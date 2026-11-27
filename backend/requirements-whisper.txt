@@ -1,0 +1,3 @@
+# Optional local Whisper speech-to-text support (no API key required).
+# Install with: pip install -r requirements-whisper.txt
+faster-whisper==1.2.1
