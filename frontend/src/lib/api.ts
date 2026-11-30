@@ -19,6 +19,21 @@ import type {
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") || "http://localhost:8000";
 
+export class ApiError extends Error {
+  status?: number;
+  isNetworkError: boolean;
+
+  constructor(
+    message: string,
+    options?: { status?: number; isNetworkError?: boolean }
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = options?.status;
+    this.isNetworkError = Boolean(options?.isNetworkError);
+  }
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
@@ -130,6 +145,7 @@ export const api = {
       session_id?: string;
       customer_name?: string;
       role?: "auto" | "shopkeeper" | "customer";
+      pending_context?: VoicePendingContext | null;
     }
   ): Promise<VoiceTranscribeResponse> => {
     const formData = new FormData();
@@ -139,11 +155,23 @@ export const api = {
     if (options.session_id) formData.append("session_id", options.session_id);
     if (options.customer_name) formData.append("customer_name", options.customer_name);
     if (options.role) formData.append("role", options.role);
+    if (options.pending_context) {
+      formData.append("pending_context", JSON.stringify(options.pending_context));
+    }
 
-    const res = await fetch(`${API_BASE}/api/voice/transcribe`, {
-      method: "POST",
-      body: formData,
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}/api/voice/transcribe`, {
+        method: "POST",
+        body: formData,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Failed to fetch";
+      throw new ApiError(
+        `Cannot reach transcription backend at ${API_BASE} (${reason}). Check that FastAPI is running on port 8000.`,
+        { isNetworkError: true }
+      );
+    }
     if (!res.ok) {
       let detail = `Audio transcription failed (${res.status})`;
       try {
@@ -152,7 +180,7 @@ export const api = {
       } catch {
         // ignore parse error
       }
-      throw new Error(detail);
+      throw new ApiError(detail, { status: res.status });
     }
     return res.json() as Promise<VoiceTranscribeResponse>;
   },

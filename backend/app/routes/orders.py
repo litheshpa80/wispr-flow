@@ -27,7 +27,13 @@ def list_orders(
 @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
 def create_order(payload: OrderCreate, db: Session = Depends(get_db)) -> Order:
     """Create an order and automatically compute line subtotals and grand total."""
-    return execute_order_creation(db, payload)
+    try:
+        return execute_order_creation(db, payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
 
 @router.put("/{order_id}/status", response_model=OrderOut)
@@ -44,6 +50,14 @@ def update_order_status(
     if not order:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Order not found."
+        )
+
+    if payload.status == "confirmed" and any(
+        item.needs_clarification for item in order.items
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot confirm an incomplete order while items need clarification.",
         )
 
     order.status = payload.status

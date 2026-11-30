@@ -166,6 +166,10 @@ def execute_order_creation(db: Session, payload: OrderCreate) -> Order:
         )
 
     resolved_status = payload.status
+    if any_needs_clarification and resolved_status == "confirmed":
+        raise ValueError(
+            "Incomplete orders requiring clarification cannot be confirmed as complete bills."
+        )
     if resolved_status is None:
         resolved_status = "needs_review" if any_needs_clarification else "pending"
 

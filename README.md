@@ -13,14 +13,14 @@ Millions of small Indian shopkeepers manage daily price changes and neighbourhoo
 ## Key Features
 
 - **Conversational Voice State Machine**: Supports multi-turn spoken confirmation (`"Haan"` / `"Howdu"` / `"Aama"`), cancellation (`"Nahi"` / `"Beda"` / `"Vendaam"`), and inline price/quantity corrections (`"Aloo ka rate 28 karo"`, `"Urulai vilai 28 aakkunga"`), alongside accessible UI buttons.
-- **Multilingual & Code-Mixed Parsing**: Supports Hindi (Devanagari & Hinglish), Kannada (Kannada script & Kanglish), and Tamil (Tamil script & Tanglish) numbers, units, conjunctions, and regional product aliases.
+- **Multilingual & Code-Mixed Parsing**: Supports English, Hinglish, Hindi (Devanagari), Kannada (Kannada script & Kanglish), and Tamil (Tamil script & Tanglish) numbers, units, conjunctions, and regional product aliases across varied word orders (e.g. `"Tomato, 35 Rupees per kilo, Aloo, 25 Rupees per kilo."` and `"35 rupees kilo tomato, 25 rupees kilo potato."`).
 - **Phonetic & Fuzzy Product Matching + Safety Guards**:
-  - Resolves Indian-English phonetic spelling variants (e.g., `tamater` → `Tomato`, `aaloo` → `Potato`, `takkali` → `Tomato`) with visible confidence badges.
-  - Never auto-creates new products from uncertain transcriptions; unknown products require explicit approval, and unresolved order items are flagged `needs_review` instead of guessing prices or quantities.
-- **Native-Script TTS Replies**: Generates native Devanagari, Kannada, and Tamil speech prompts (`tts_text`) and checks `window.speechSynthesis.getVoices()` before speaking—never silently speaking English when a regional voice pack is unavailable.
+  - Resolves Indian-English phonetic spelling variants (e.g., `tamater` → `Tomato`, `aaloo` → `Potato`, `takkali` → `Tomato`, `pyaaz` → `Onion`) with visible confidence badges.
+  - Never auto-creates new products or substitutes unrelated items from uncertain transcriptions; unresolved order items keep already-recognized items intact across clarification turns, block premature confirmation of incomplete bills (`HTTP 400` & disabled UI confirm), and support shopkeeper `needs_review` saving.
+- **Native-Script TTS Replies & Sales Summary Fallback**: Generates native Devanagari, Kannada, and Tamil speech prompts (`tts_text`) and checks `window.speechSynthesis.getVoices()` before speaking—only confirming audio playback on `utterance.onstart` and falling back cleanly to on-screen regional text notices (including on Sales Reports **Speak Daily Summary**) without silently speaking English.
 - **Pluggable Speech Pipeline**:
-  - **Browser Speech Recognition** (`SpeechRecognition` / `webkitSpeechRecognition`) as the zero-setup default.
-  - **Optional Local Whisper** (`MediaRecorder` audio upload → `POST /api/voice/transcribe` → `faster-whisper`) with no API keys and lazy model loading (no large model downloads at startup).
+  - **Browser Speech Recognition** (`SpeechRecognition` / `webkitSpeechRecognition`) as the zero-setup default, with diagnostic error reporting.
+  - **Optional Local Whisper** (`MediaRecorder` audio upload → `POST /api/voice/transcribe` → `faster-whisper` via mono 16 kHz `float32` PyAV decoding) with no API keys, lazy model loading, `task="transcribe"` code-mixed language preference, and pending clarification context hints.
   - **Demo Mode & Text Fallback**: Works even when microphone permissions are denied or unavailable.
 - **Storefront & Billing Dashboard**: Configurable shop/owner branding across dashboard and bills, live KPIs, Price List CRUD (`kg`, `piece`, `litre`), automatic bill calculation preserving historical unit prices, Customers directory with simulated broadcast logs (no external WhatsApp API), Sales Reports, and Settings.
 
@@ -93,7 +93,7 @@ awaaz-dukaan/
 ## Setup & Local Development
 
 ### Prerequisites
-- Python 3.12+
+- Standalone Python 3.12+ (on Windows, use `python.org` Python 3.12 rather than Anaconda Python if enabling `faster-whisper` so `ctranslate2` loads the system `MSVCP140.dll`)
 - Node.js 20+ & npm
 - (Optional) Docker & Docker Compose
 - (Optional) `faster-whisper` if using local server-side audio transcription
@@ -236,9 +236,9 @@ docker compose up --build
 
 ## Current Limitations
 
-- **Live Acoustic Microphone Testing**: Headless CI/browser automation cannot speak real audio; live mic recognition with Chrome Web Speech API or local `faster-whisper` requires manual testing on a machine with a microphone.
-- **Optional `faster-whisper` Model Size**: Not installed by default in `requirements.txt` to avoid downloading ~150MB–500MB weights at startup; CPU transcription latency depends on host hardware.
-- **OS Regional TTS Voices**: Browser `SpeechSynthesis` only speaks Kannada (`kn-IN`) or Tamil (`ta-IN`) if those language voice packs are installed on the user's OS/browser; otherwise the UI suppresses English fallback and displays native-script text.
+- **Live Acoustic Microphone Testing**: Headless browser verification tested the `MediaRecorder` → `/api/voice/transcribe` → `faster-whisper` pipeline using synthesized spoken WAV streams (`--use-file-for-fake-audio-capture`), while physical microphone speech with natural accents and Browser Web Speech API (`SpeechRecognition`) require manual testing on a machine with microphone hardware.
+- **Optional `faster-whisper` Model Size**: Not installed by default in `requirements.txt` to avoid downloading ~150MB–500MB weights at startup; CPU transcription latency depends on host hardware, and Indian accents on rare/out-of-vocabulary words can still require clarification.
+- **OS Regional TTS Voices**: Browser `SpeechSynthesis` only speaks Hindi (`hi-IN`), Kannada (`kn-IN`), or Tamil (`ta-IN`) if matching language voice packs are installed on the user's OS/browser; otherwise the UI suppresses English fallback and displays native-script text with an explicit audio-unavailable notice.
 - **Deterministic NLU Scope**: Parses structured grocery/kirana price, order, and summary patterns rather than open-ended LLM conversation.
 - **Simulated Customer Messaging**: Price-list sharing is logged locally in SQLite (`BroadcastLog`) and does not connect to WhatsApp Business API.
 - **Single-Store MVP**: No multi-tenant login or authentication layer.

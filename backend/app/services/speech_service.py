@@ -8,6 +8,7 @@ downstream parsing or route contracts.
 from abc import ABC, abstractmethod
 from difflib import SequenceMatcher
 import importlib.util
+import io
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,13 @@ from app.services.transaction_service import (
 
 # Optional in-memory conversational context store keyed by session_id
 _VOICE_SESSION_STORE: Dict[str, VoicePendingContext] = {}
+
+
+def get_pending_session(session_id: Optional[str]) -> Optional[VoicePendingContext]:
+    """Return any stored pending conversational context for a voice session."""
+    if not session_id:
+        return None
+    return _VOICE_SESSION_STORE.get(session_id)
 
 CONFIRM_TOKENS = {
     "haan", "ha", "han", "hanji", "yes", "yeah", "yep", "ok", "okay", "confirm",
@@ -78,6 +86,70 @@ class BaseSpeechAdapter(ABC):
 
 class WhisperUnavailableError(RuntimeError):
     """Raised when faster-whisper is not installed or cannot load a local model."""
+
+
+class AudioDecodeError(ValueError):
+    """Raised when uploaded audio cannot be decoded into a valid mono 16 kHz waveform."""
+
+
+def _decode_audio_to_float32_mono_16k(
+    audio_bytes: bytes,
+    filename: Optional[str] = None,
+) -> Any:
+    """Decode uploaded audio bytes to a mono 16 kHz float32 NumPy waveform via PyAV.
+
+    Avoids faster-whisper's internal ``av.open(..., metadata_errors="ignore")`` call,
+    which raises ``TypeError`` on PyAV >= 17 (including av==19.x).
+    """
+    try:
+        import av
+        import numpy as np
+    except ImportError as exc:
+        raise WhisperUnavailableError(
+            "Audio decoding dependencies (av/numpy) for faster-whisper are missing."
+        ) from exc
+
+    suffix = Path(filename).suffix if filename and Path(filename).suffix else ".webm"
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+
+        resampler = av.audio.resampler.AudioResampler(
+            format="s16",
+            layout="mono",
+            rate=16000,
+        )
+        pcm_buffer = io.BytesIO()
+        try:
+            with av.open(tmp_path, mode="r") as container:
+                if not container.streams.audio:
+                    raise AudioDecodeError("Uploaded file does not contain an audio stream.")
+                for frame in container.decode(audio=0):
+                    for resampled in resampler.resample(frame):
+                        pcm_buffer.write(resampled.to_ndarray().tobytes())
+                for resampled in resampler.resample(None):
+                    pcm_buffer.write(resampled.to_ndarray().tobytes())
+        except AudioDecodeError:
+            raise
+        except Exception as exc:
+            raise AudioDecodeError(f"Could not decode uploaded audio: {exc}") from exc
+
+        pcm_bytes = pcm_buffer.getvalue()
+        if not pcm_bytes:
+            raise AudioDecodeError("Uploaded audio contains no decodable audio frames.")
+
+        waveform = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if waveform.size == 0:
+            raise AudioDecodeError("Uploaded audio contains zero samples.")
+        return waveform
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 class WhisperSpeechAdapter(BaseSpeechAdapter):
@@ -146,32 +218,46 @@ class WhisperSpeechAdapter(BaseSpeechAdapter):
             raise ValueError("Uploaded audio payload is empty.")
 
         model = self._get_model()
-        suffix = Path(filename).suffix if filename and Path(filename).suffix else ".webm"
-        whisper_lang = language if language in ("hi", "kn", "ta", "en") else None
+        audio_waveform = _decode_audio_to_float32_mono_16k(
+            audio_bytes=audio_bytes,
+            filename=filename,
+        )
+        preferred_lang = language if language in ("hi", "kn", "ta", "en") else None
 
-        tmp_path: Optional[str] = None
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(audio_bytes)
-                tmp_path = tmp.name
+        # Treat selected UI language as a preference, not a hard transcription lock,
+        # so English/Hinglish/code-mixed speech transcribes accurately in any mode,
+        # while explicitly staying in transcribe mode (never translating).
+        segments, info = model.transcribe(
+            audio_waveform,
+            language=None,
+            task="transcribe",
+            initial_prompt=initial_prompt,
+            vad_filter=True,
+            beam_size=5,
+        )
+        segment_list = list(segments)
+        detected_lang = getattr(info, "language", None)
+        detected_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
 
-            segments, _ = model.transcribe(
-                tmp_path,
-                language=whisper_lang,
+        if preferred_lang and (
+            detected_lang not in ("en", "hi", "kn", "ta") or detected_prob < 0.50
+        ):
+            fallback_segments, _ = model.transcribe(
+                audio_waveform,
+                language=preferred_lang,
+                task="transcribe",
                 initial_prompt=initial_prompt,
                 vad_filter=True,
                 beam_size=5,
             )
-            transcript = " ".join(
-                seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
-            )
-            return " ".join(transcript.split())
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+            fallback_list = list(fallback_segments)
+            if fallback_list:
+                segment_list = fallback_list
+
+        transcript = " ".join(
+            seg.text.strip() for seg in segment_list if getattr(seg, "text", "").strip()
+        )
+        return " ".join(transcript.split())
 
     def transcribe_or_normalize(self, transcript: str, language: str) -> str:
         return " ".join(transcript.strip().split())
@@ -276,7 +362,8 @@ PRICE_KEYWORDS = {
 
 ORDER_KEYWORDS = {
     "bhejo", "bhejna", "chahiye", "dedo", "de", "do", "order", "send", "deliver",
-    "kalsi", "kalisi", "kodu", "beku", "anuppunga", "anuppu", "venum", "kudunga", "kodunga",
+    "kalsi", "kalisi", "kodu", "beku", "anuppunga", "anupunga", "upunga", "anuppu",
+    "venum", "kudunga", "kodunga",
     "भेजो", "भेजना", "चाहिए", "देदो", "दीजिए", "ऑर्डर",
     "ಕಳಿಸಿ", "ಕೊಡಿ", "ಬೇಕು", "ಆರ್ಡರ್",
     "அனுப்புங்க", "அனுப்பு", "வேண்டும்", "வேணும்", "கொடுங்க", "ஆர்டர்",
@@ -299,6 +386,10 @@ STOPWORDS = (
         "ka", "ke", "ki", "ko", "se", "mein", "me", "hai", "hain", "aur", "and",
         "mattu", "matrum", "for", "please", "pls", "ji", "bhaiya", "anna", "akka",
         "liya", "liye", "ge", "ku", "la", "per", "prati", "rs.", "₹",
+        "is", "are", "was", "were", "am", "a", "an", "the", "at", "of", "in", "on",
+        "to", "by", "each", "only", "cost", "costs", "costing", "sell", "selling",
+        "sold", "now", "prices", "rates", "ho", "gaya", "gayi", "hoga", "from",
+        "with", "about", "around",
         "का", "के", "की", "को", "से", "में", "है", "हैं", "और", "तथा", "लिए", "प्रति",
         "ಮತ್ತು", "ಹಾಗೂ", "ಗೆ", "ನ", "ಲ್ಲಿ", "ಇದೆ",
         "மற்றும்", "க்கு", "உள்ள", "ஆகும்",
@@ -324,7 +415,8 @@ def _format_num(val: float) -> str:
 
 
 def _normalize_text(text: str) -> str:
-    cleaned = text.translate(NATIVE_DIGIT_TRANS).replace("₹", " rs ").replace("/", " ")
+    cleaned = re.sub(r"\bRs\.", " rs ", text, flags=re.IGNORECASE)
+    cleaned = cleaned.translate(NATIVE_DIGIT_TRANS).replace("₹", " rs ").replace("/", " ")
     # Separate attached digits and words e.g., "30rs" or "2kg" or "30रुपये"
     cleaned = re.sub(r"(\d+(?:\.\d+)?)([A-Za-z\u0900-\u0D7F]+)", r"\1 \2", cleaned)
     cleaned = re.sub(r"([A-Za-z\u0900-\u0D7F]+)(\d+(?:\.\d+)?)", r"\1 \2", cleaned)
@@ -332,9 +424,10 @@ def _normalize_text(text: str) -> str:
 
 
 def _split_clauses(text: str) -> List[str]:
-    # Split on commas, semicolons, danda, newlines, or Latin/Indic conjunctions
+    # Split on commas, semicolons, sentence periods (preserving decimals like 35.5), danda, newlines, or conjunctions
+    # Note: Whisper frequently transcribes Hindi "aur" ("and") as "or".
     parts = re.split(
-        r"[,;\n।]+|\b(?:aur|and|mattu|matrum|plus)\b|(?:और|तथा|एवं|ಮತ್ತು|ಹಾಗೂ|மற்றும்)",
+        r"[,;\n।?!]+|\.(?!\d)|\b(?:aur|or|and|mattu|matrum|plus)\b|(?:और|तथा|एवं|ಮತ್ತು|ಹಾಗೂ|மற்றும்)",
         text,
         flags=re.IGNORECASE,
     )
@@ -345,16 +438,17 @@ def _split_clauses(text: str) -> List[str]:
 # (Phonetic variations like "tamater" / "aaloo" are intentionally resolved by Tier 2/3 matchers)
 BUILTIN_PRODUCT_ALIASES: Dict[str, List[str]] = {
     "tomato": [
-        "tamatar", "thakkali", "takkali",
-        "टमाटर", "ಟೊಮೇಟೊ", "ಟೊಮೆಟೊ", "தக்காளி",
+        "tomatoes", "tamatar", "tamataro", "thakkali", "takkali", "thakali",
+        "टमाटर", "ಟೊಮೇಟೊ", "ಟೊಮೆಟೊ", "ತಕ್ಕಾಳಿ", "தக்காளி",
     ],
     "potato": [
-        "aloo", "alu", "aalu", "batata", "urulaikizhangu", "urulai kilangu",
-        "urulai", "alugadde", "आलू", "ಆಲೂಗಡ್ಡೆ", "ಆಲೂ", "உருளைக்கிழங்கு", "உருளை",
+        "potatoes", "aloo", "alu", "aalu", "batata", "urulaikizhangu", "urulai kilangu",
+        "urulaikilangu", "urulai", "alugadde", "aloogadde",
+        "आलू", "ಆಲೂಗಡ್ಡೆ", "ಆಲೂ", "உருளைக்கிழங்கு", "உருளை",
     ],
     "onion": [
-        "pyaz", "pyaaz", "kanda", "vengayam", "eerulli", "irulli",
-        "प्याज", "प्याज़", "ಈರುಳ್ಳಿ", "வெங்காயம்",
+        "onions", "pyaz", "pyaaz", "piyaz", "piyaaz", "kanda", "vengayam", "vengaayam",
+        "eerulli", "irulli", "erulli", "प्याज", "प्याज़", "ಈರುಳ್ಳಿ", "வெங்காயம்",
     ],
     "milk": ["doodh", "dudh", "paal", "pal", "haalu", "halu", "दूध", "ಹಾಲು", "பால்"],
     "rice": ["chawal", "chaval", "arisi", "akki", "चावल", "ಅಕ್ಕಿ", "அரிசி"],
@@ -512,6 +606,133 @@ def _extract_number(clause: str) -> Optional[float]:
         if tok in NUMBER_WORDS:
             return NUMBER_WORDS[tok]
     return None
+
+
+def _extract_price_value(clause: str) -> Optional[float]:
+    """Extract monetary price from a clause, preferring currency-adjacent numbers."""
+    currency_pattern = (
+        r"(?:rupee|rupees|rs\.?|inr|rupaye|rupaya|rupayi|rooba|rubai|"
+        r"रुपये|रुपए|रुपया|ರೂಪಾಯಿ|ರூಪಾಯಿ|ரூபாய்|ரூபா)"
+    )
+    after_num = re.search(
+        rf"\b(\d+(?:\.\d+)?)\s*{currency_pattern}",
+        clause,
+        flags=re.IGNORECASE,
+    )
+    if after_num:
+        return float(after_num.group(1))
+
+    before_num = re.search(
+        rf"(?:₹|{currency_pattern})\s*(\d+(?:\.\d+)?)\b",
+        clause,
+        flags=re.IGNORECASE,
+    )
+    if before_num:
+        return float(before_num.group(1))
+
+    return _extract_number(clause)
+
+
+def _is_item_token(tok: str) -> bool:
+    low = tok.lower()
+    if re.fullmatch(r"\d+(?:\.\d+)?", low):
+        return False
+    return low not in STOPWORDS and low not in NUMBER_WORDS
+
+
+def _split_multi_price_clause(clause: str) -> List[str]:
+    """Split run-on clauses containing multiple item-price pairs without commas."""
+    matches = list(re.finditer(r"[\w\u0900-\u0D7F]+(?:\.\d+)?", clause))
+    if len(matches) < 4:
+        return [clause]
+
+    tokens = [m.group(0) for m in matches]
+    num_indices = [
+        idx
+        for idx, tok in enumerate(tokens)
+        if re.fullmatch(r"\d+(?:\.\d+)?", tok) or tok.lower() in NUMBER_WORDS
+    ]
+    if len(num_indices) < 2:
+        return [clause]
+
+    # Count distinct contiguous non-stopword spans (products/candidates)
+    item_spans = 0
+    in_span = False
+    for tok in tokens:
+        if _is_item_token(tok):
+            if not in_span:
+                item_spans += 1
+                in_span = True
+        else:
+            in_span = False
+
+    if item_spans < 2:
+        return [clause]
+
+    has_item_before_first_num = any(_is_item_token(tokens[i]) for i in range(0, num_indices[0]))
+    cut_char_positions: List[int] = []
+
+    for k in range(len(num_indices) - 1):
+        left_num = num_indices[k]
+        right_num = num_indices[k + 1]
+        between_items = [i for i in range(left_num + 1, right_num) if _is_item_token(tokens[i])]
+        if not between_items:
+            continue
+        if has_item_before_first_num:
+            # Word order: "<item1> <price1> <item2> <price2>" -> cut before item2
+            cut_char_positions.append(matches[between_items[0]].start())
+        else:
+            # Word order: "<price1> <item1> <price2> <item2>" -> cut before price2
+            cut_char_positions.append(matches[right_num].start())
+
+    if not cut_char_positions:
+        return [clause]
+
+    parts: List[str] = []
+    prev = 0
+    for pos in cut_char_positions:
+        chunk = clause[prev:pos].strip(" ,.;!?।")
+        if chunk:
+            parts.append(chunk)
+        prev = pos
+    tail = clause[prev:].strip(" ,.;!?।")
+    if tail:
+        parts.append(tail)
+    return parts or [clause]
+
+
+def _prepare_price_clauses(
+    clauses: List[str], alias_index: List[Tuple[str, Product]]
+) -> List[str]:
+    """Split run-on multi-price phrases and merge comma-separated item/price pairs."""
+    expanded: List[str] = []
+    for clause in clauses:
+        expanded.extend(_split_multi_price_clause(clause))
+
+    def _classify(text: str) -> Tuple[bool, bool]:
+        prod, _, _, mtype = _match_product_with_confidence(text, alias_index)
+        cand = _extract_candidate_product_phrase(text)
+        has_item = (prod is not None and mtype != "none") or bool(cand)
+        has_price = _extract_price_value(text) is not None
+        return has_item, has_price
+
+    merged: List[str] = []
+    i = 0
+    while i < len(expanded):
+        curr = expanded[i]
+        curr_item, curr_price = _classify(curr)
+        if i + 1 < len(expanded):
+            nxt = expanded[i + 1]
+            nxt_item, nxt_price = _classify(nxt)
+            if (curr_item and not curr_price and nxt_price and not nxt_item) or (
+                curr_price and not curr_item and nxt_item and not nxt_price
+            ):
+                merged.append(f"{curr} {nxt}".strip())
+                i += 2
+                continue
+        merged.append(curr)
+        i += 1
+    return merged
 
 
 def _extract_candidate_product_phrase(clause: str) -> str:
@@ -720,9 +941,9 @@ class VoiceCommandParser:
             return "place_order"
 
         # Default fallback: if clauses look like "<item> <number>" without order verbs, treat as price update
-        if clauses and any(
+        if (clauses and any(
             re.search(r"[A-Za-z\u0900-\u0D7F]+\s+\d+", c) for c in clauses
-        ):
+        )) or re.search(r"[A-Za-z\u0900-\u0D7F]+[\s,]+\d+", lower_norm):
             return "price_update"
 
         return "unknown"
@@ -737,12 +958,13 @@ class VoiceCommandParser:
     ) -> VoiceProcessResponse:
         extracted: List[ExtractedPriceItem] = []
         ambiguous: List[AmbiguousItem] = []
+        prepared_clauses = _prepare_price_clauses(clauses, alias_index)
 
-        for clause in clauses:
+        for clause in prepared_clauses:
             product, matched_alias, confidence, match_type = _match_product_with_confidence(
                 clause, alias_index
             )
-            price = _extract_number(clause)
+            price = _extract_price_value(clause)
             unit = _extract_unit(clause)
 
             if match_type == "uncertain" and product is not None:
@@ -783,13 +1005,27 @@ class VoiceCommandParser:
                         )
                     )
                 else:
-                    ambiguous.append(
-                        AmbiguousItem(
-                            spoken_text=clause,
-                            reason="Could not identify product or price clearly.",
-                            missing_field="unknown_item" if not candidate else "price",
+                    if not candidate and price is not None:
+                        ambiguous.append(
+                            AmbiguousItem(
+                                spoken_text=clause,
+                                reason=(
+                                    f"Price ₹{_format_num(price)}/{unit or 'kg'} has no product name. "
+                                    "Please specify which product this rate is for."
+                                ),
+                                suggested_price=round(price, 2),
+                                suggested_unit=unit or "kg",
+                                missing_field="product",
+                            )
                         )
-                    )
+                    else:
+                        ambiguous.append(
+                            AmbiguousItem(
+                                spoken_text=clause,
+                                reason="Could not identify product or price clearly.",
+                                missing_field="unknown_item" if not candidate else "price",
+                            )
+                        )
                 continue
 
             if price is None:
@@ -1025,7 +1261,10 @@ class VoiceCommandParser:
             next_pending = None
         elif needs_clarification:
             reasons = "; ".join(a.reason for a in ambiguous)
-            prompt = f"Clarification needed: {reasons}"
+            prompt = (
+                f"Clarification needed: {reasons} Please repeat unclear item(s) or "
+                "save for shopkeeper review — incomplete orders cannot be confirmed as complete bills."
+            )
             voice_reply = self._localized_uncertain_match_tts(
                 request.language, ambiguous[0].suggested_product
             )
@@ -1232,7 +1471,9 @@ class VoiceCommandParser:
         if pending.action_type == "price_update" and not (has_order_verb and not has_price_hint):
             products: List[Product] = self.db.query(Product).all()
             alias_index = _build_alias_index(products)
-            clauses = _split_clauses(_normalize_text(normalized))
+            clauses = _prepare_price_clauses(
+                _split_clauses(_normalize_text(normalized)), alias_index
+            )
             updated_list = list(pending.extracted_prices)
             applied_any = False
 
@@ -1240,7 +1481,7 @@ class VoiceCommandParser:
                 prod, matched_alias, confidence, match_type = _match_product_with_confidence(
                     clause, alias_index
                 )
-                new_price = _extract_number(clause)
+                new_price = _extract_price_value(clause)
                 new_unit = _extract_unit(clause)
                 if prod is not None and match_type != "uncertain" and new_price is not None:
                     applied_any = True
@@ -1295,11 +1536,20 @@ class VoiceCommandParser:
                     pending_context=next_pending,
                 )
 
-        if pending.action_type == "place_order":
+        is_order_clarification = (
+            pending.action_type == "clarify_uncertain_item"
+            and (
+                bool(pending.extracted_orders)
+                or any(a.suggested_quantity is not None for a in pending.ambiguous_items)
+            )
+            and not pending.extracted_prices
+        )
+        if pending.action_type == "place_order" or is_order_clarification:
             products = self.db.query(Product).all()
             alias_index = _build_alias_index(products)
             clauses = _split_clauses(_normalize_text(normalized))
             updated_orders = list(pending.extracted_orders)
+            followup_ambiguous: List[AmbiguousItem] = []
             applied_any = False
 
             for clause in clauses:
@@ -1308,6 +1558,15 @@ class VoiceCommandParser:
                 )
                 new_qty = _extract_number(clause)
                 new_unit = _extract_unit(clause)
+                if (
+                    new_qty is None
+                    and is_order_clarification
+                    and len(clauses) == 1
+                    and len(pending.ambiguous_items) == 1
+                    and pending.ambiguous_items[0].suggested_quantity is not None
+                ):
+                    new_qty = pending.ambiguous_items[0].suggested_quantity
+                    new_unit = new_unit or pending.ambiguous_items[0].suggested_unit
                 if prod is not None and match_type != "uncertain" and new_qty is not None and new_qty > 0:
                     applied_any = True
                     unit_val = new_unit or prod.unit
@@ -1335,8 +1594,37 @@ class VoiceCommandParser:
                         updated_orders[found_idx] = item_obj
                     else:
                         updated_orders.append(item_obj)
+                elif match_type == "uncertain" and prod is not None:
+                    followup_ambiguous.append(
+                        AmbiguousItem(
+                            spoken_text=clause,
+                            reason=(
+                                f"Uncertain match: did you mean '{prod.name}' "
+                                f"({int(confidence * 100)}% match)?"
+                            ),
+                            suggested_product=prod.name,
+                            suggested_product_id=prod.id,
+                            suggested_quantity=new_qty,
+                            suggested_unit=new_unit or prod.unit,
+                            confidence=confidence,
+                            missing_field="unknown_item",
+                        )
+                    )
+                else:
+                    cand = _extract_candidate_product_phrase(clause)
+                    if cand or new_qty is not None:
+                        followup_ambiguous.append(
+                            AmbiguousItem(
+                                spoken_text=clause,
+                                reason=f"'{cand or clause}' is not in your price list.",
+                                suggested_product=cand.title() if cand else None,
+                                suggested_quantity=new_qty,
+                                suggested_unit=new_unit or "kg",
+                                missing_field="unknown_item" if cand else "product",
+                            )
+                        )
 
-            if applied_any:
+            if applied_any and not followup_ambiguous:
                 total = round(sum(i.subtotal for i in updated_orders), 2)
                 next_pending = VoicePendingContext(
                     action_type="place_order",
@@ -1347,6 +1635,11 @@ class VoiceCommandParser:
                 )
                 if request.session_id:
                     _VOICE_SESSION_STORE[request.session_id] = next_pending
+                items_summary = ", ".join(
+                    f"{_format_num(i.quantity)} {i.unit} {i.product_name} (₹{_format_num(i.subtotal)})"
+                    for i in updated_orders
+                )
+                prompt = f"Order for {pending.customer_name}: {items_summary}. Total = ₹{_format_num(total)}. Confirm order?"
                 reply = self._localized_order_reply(
                     request.language, pending.customer_name, total, needs_clarification=False
                 )
@@ -1358,13 +1651,53 @@ class VoiceCommandParser:
                     speech_engine=engine_name,
                     extracted_orders=updated_orders,
                     calculated_total=total,
-                    confirmation_prompt=reply,
+                    confirmation_prompt=prompt,
                     voice_reply=reply,
                     tts_text=reply,
                     requires_confirmation=True,
                     needs_clarification=False,
                     customer_name=pending.customer_name,
                     conversation_state="awaiting_confirmation",
+                    pending_context=next_pending,
+                )
+
+            if followup_ambiguous:
+                total = round(sum(i.subtotal for i in updated_orders), 2)
+                next_pending = VoicePendingContext(
+                    action_type="clarify_uncertain_item",
+                    extracted_orders=updated_orders,
+                    ambiguous_items=followup_ambiguous,
+                    customer_name=pending.customer_name,
+                    raw_transcript=f"{pending.raw_transcript} | {request.transcript}",
+                )
+                if request.session_id:
+                    _VOICE_SESSION_STORE[request.session_id] = next_pending
+                reasons = "; ".join(a.reason for a in followup_ambiguous)
+                prompt = (
+                    f"Clarification needed: {reasons} Please repeat unclear item(s) "
+                    "(e.g. '2 kilo tamatar') or save for shopkeeper review — "
+                    "incomplete orders cannot be confirmed as complete bills."
+                )
+                reply = self._localized_uncertain_match_tts(
+                    request.language, followup_ambiguous[0].suggested_product
+                )
+                return VoiceProcessResponse(
+                    intent="place_order",
+                    language=request.language,
+                    transcript=request.transcript,
+                    normalized_transcript=normalized,
+                    speech_engine=engine_name,
+                    extracted_orders=updated_orders,
+                    ambiguous_items=followup_ambiguous,
+                    calculated_total=total,
+                    confirmation_prompt=prompt,
+                    voice_reply=reply,
+                    tts_text=reply,
+                    requires_confirmation=True,
+                    needs_clarification=True,
+                    mark_for_review=not applied_any or request.clarification_attempt >= 1,
+                    customer_name=pending.customer_name,
+                    conversation_state="awaiting_clarification",
                     pending_context=next_pending,
                 )
 
@@ -1451,6 +1784,43 @@ class VoiceCommandParser:
                         ),
                     },
                 )
+
+        # Never confirm an incomplete order that still has unresolved items
+        if pending.action_type == "clarify_uncertain_item" and (
+            pending.extracted_orders
+            or any(a.suggested_quantity is not None for a in pending.ambiguous_items)
+        ):
+            total = round(sum(i.subtotal for i in pending.extracted_orders), 2)
+            reasons = "; ".join(a.reason for a in pending.ambiguous_items)
+            prompt = (
+                f"Cannot confirm incomplete order: {reasons}. "
+                "Please repeat the unclear item or mark for shopkeeper review."
+            )
+            reply = self._localized_uncertain_match_tts(
+                request.language,
+                pending.ambiguous_items[0].suggested_product
+                if pending.ambiguous_items
+                else None,
+            )
+            return VoiceProcessResponse(
+                intent="place_order",
+                language=request.language,
+                transcript=request.transcript,
+                normalized_transcript=normalized,
+                speech_engine=engine_name,
+                extracted_orders=pending.extracted_orders,
+                ambiguous_items=pending.ambiguous_items,
+                calculated_total=total,
+                confirmation_prompt=prompt,
+                voice_reply=reply,
+                tts_text=reply,
+                requires_confirmation=True,
+                needs_clarification=True,
+                mark_for_review=True,
+                customer_name=pending.customer_name,
+                conversation_state="awaiting_clarification",
+                pending_context=pending,
+            )
 
         # Fallback: ask to repeat clearly
         prompt = self._localized_clarification_prompt(request.language)

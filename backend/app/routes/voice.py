@@ -10,13 +10,16 @@ from app.models.models import Product
 from app.schemas.schemas import (
     PriceConfirmRequest,
     PriceConfirmResponse,
+    VoicePendingContext,
     VoiceProcessRequest,
     VoiceProcessResponse,
 )
 from app.services.speech_service import (
+    AudioDecodeError,
     VoiceCommandParser,
     WhisperSpeechAdapter,
     WhisperUnavailableError,
+    get_pending_session,
     get_speech_provider_status,
 )
 from app.services.transaction_service import execute_price_confirmation
@@ -38,6 +41,7 @@ async def transcribe_voice_audio(
     session_id: Optional[str] = Form(None),
     role: str = Form("auto"),
     customer_name: Optional[str] = Form(None),
+    pending_context: Optional[str] = Form(None),
     db: Session = Depends(get_db),
 ) -> dict:
     """Transcribe uploaded audio with optional local faster-whisper and optionally parse it."""
@@ -48,12 +52,52 @@ async def transcribe_voice_audio(
             detail="Uploaded audio file is empty.",
         )
 
+    parsed_pending: Optional[VoicePendingContext] = None
+    if pending_context and pending_context.strip():
+        try:
+            parsed_pending = VoicePendingContext.model_validate_json(pending_context)
+        except Exception:
+            parsed_pending = None
+    if parsed_pending is None and session_id:
+        parsed_pending = get_pending_session(session_id)
+
     lang_code = language if language in ("hi", "kn", "ta", "en") else "hi"
     products = db.query(Product).all()
     catalog_terms = ", ".join(p.name for p in products[:20])
+    lang_vocab_hints = {
+        "hi": (
+            "Hindi/Hinglish/English kirana vocabulary: "
+            "tamatar, tomato, aloo, potato, potatoes, pyaaz, pyaz, onion, "
+            "doodh, milk, chawal, rice, toor dal, cheeni, sugar, dhaniya, coriander, "
+            "kilo, kg, litre, piece, rupees, bhejo, chahiye, haan, nahi, "
+            "टमाटर, आलू, प्याज, दूध, चावल, चीनी, किलो, रुपये."
+        ),
+        "kn": (
+            "Kannada/English kirana vocabulary: "
+            "tomato, potato, potatoes, onion, alugadde, eerulli, haalu, akki, "
+            "togari bele, sakkare, kothambari, kilo, litre, rupayi, kalisi, beku, howdu, beda, "
+            "ಟೊಮೇಟೊ, ಆಲೂಗಡ್ಡೆ, ಈರುಳ್ಳಿ, ಹಾಲು, ಅಕ್ಕಿ."
+        ),
+        "ta": (
+            "Tamil/English kirana vocabulary: "
+            "thakkali, tomato, urulaikizhangu, potato, potatoes, vengayam, onion, "
+            "paal, arisi, paruppu, sakkarai, kothamalli, kilo, litre, rooba, anuppunga, venum, aama, vendaam, "
+            "தக்காளி, உருளைக்கிழங்கு, வெங்காயம், பால், அரிசி."
+        ),
+    }
+    clarification_hint = ""
+    if parsed_pending is not None:
+        clarification_hint = (
+            " Clarification mode active — listener expects missing kirana item name "
+            "(tomato, tamatar, potato, aloo, potatoes, onion, pyaaz) or confirmation."
+        )
     domain_prompt = (
-        f"Kirana shop items: {catalog_terms}. "
-        "Tamatar, Aloo, Pyaz, Thakkali, Urulaikizhangu, Eerulli, Rupees, Kilo."
+        f"Kirana shop catalog: {catalog_terms}. "
+        + lang_vocab_hints.get(
+            lang_code,
+            "tamatar, tomato, aloo, potato, potatoes, pyaaz, onion, kilo, litre, piece, rupees.",
+        )
+        + clarification_hint
     )
 
     adapter = WhisperSpeechAdapter()
@@ -68,6 +112,16 @@ async def transcribe_voice_audio(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
+        ) from exc
+    except (AudioDecodeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Audio transcription failed: {exc}",
         ) from exc
 
     if not transcript:
@@ -87,6 +141,7 @@ async def transcribe_voice_audio(
                 customer_name=customer_name,
                 session_id=session_id,
                 audio_source="whisper_local",
+                pending_context=parsed_pending,
             )
         )
 

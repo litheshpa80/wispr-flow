@@ -3,24 +3,34 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv_py312/
+.venv*/
 venv/
 .pytest_cache/
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 *.bak
 backend/data/
 
 # Next.js / Node
+node_modules/
 frontend/node_modules/
+.next/
 frontend/.next/
 frontend/out/
 npm-debug.log*
 
 # Environment & Secrets
 .env
+.env.*
 .env.local
 .env.*.local
+*.pem
+*.key
 
 # OS & IDE
 .DS_Store

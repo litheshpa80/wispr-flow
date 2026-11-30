@@ -13,12 +13,16 @@ import {
   Volume2,
   XCircle,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import {
   createSpeechRecognition,
   formatRupees,
+  getAvailableVoiceStatus,
   isSpeechRecognitionSupported,
   LANGUAGE_OPTIONS,
+  logVoiceDebug,
+  onVoicesChanged,
+  requestMicrophonePermission,
   speakText,
 } from "@/lib/speech";
 import type {
@@ -128,6 +132,14 @@ const VOICE_REPLY_CHIPS: Record<
   ],
 };
 
+type MicState =
+  | "idle"
+  | "requesting_permission"
+  | "listening"
+  | "processing"
+  | "success"
+  | "error";
+
 export function VoiceAssistant({
   language,
   onLanguageChange,
@@ -141,7 +153,11 @@ export function VoiceAssistant({
     "browser_stt"
   );
   const [voiceStatus, setVoiceStatus] = useState<VoiceProviderStatus | null>(null);
-  const [isListening, setIsListening] = useState(false);
+  const [micState, setMicState] = useState<MicState>("idle");
+  const [offerWhisperFallback, setOfferWhisperFallback] = useState(false);
+  const [micErrorCode, setMicErrorCode] = useState<string | null>(null);
+  const [micAudioActive, setMicAudioActive] = useState(false);
+  const [micSpeechDetected, setMicSpeechDetected] = useState(false);
   const [recordingStatus, setRecordingStatus] = useState(
     "Ready — tap the microphone or use Demo Mode"
   );
@@ -151,6 +167,11 @@ export function VoiceAssistant({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [ttsNotice, setTtsNotice] = useState<string | null>(null);
+  const [ttsPlaybackInfo, setTtsPlaybackInfo] = useState<string | null>(null);
+  const [ttsVoiceStatus, setTtsVoiceStatus] = useState<Record<
+    LanguageCode,
+    boolean
+  > | null>(null);
   const [clarificationAttempt, setClarificationAttempt] = useState(0);
 
   const [sessionId] = useState(
@@ -172,10 +193,59 @@ export function VoiceAssistant({
 
   const recognitionRef = useRef<ReturnType<typeof createSpeechRecognition>>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const utteranceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionTokenRef = useRef(0);
+  const hasErrorRef = useRef(false);
+  const finalTranscriptRef = useRef("");
+  const latestTranscriptRef = useRef("");
+
+  // Keep fresh refs to avoid stale closures in async recognition callbacks
+  const languageRef = useRef(language);
+  const pendingContextRef = useRef(pendingContext);
+  const selectedCustomerRef = useRef(selectedCustomer);
+  const clarificationAttemptRef = useRef(clarificationAttempt);
+
+  languageRef.current = language;
+  pendingContextRef.current = pendingContext;
+  selectedCustomerRef.current = selectedCustomer;
+  clarificationAttemptRef.current = clarificationAttempt;
+
+  useEffect(() => {
+    setTtsNotice(null);
+    setTtsPlaybackInfo(null);
+    setTtsVoiceStatus(getAvailableVoiceStatus());
+  }, [language]);
+
+  const isListening = micState === "listening";
+  const isRequestingPermission = micState === "requesting_permission";
+
+  const clearMicTimers = () => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (utteranceTimerRef.current) {
+      clearTimeout(utteranceTimerRef.current);
+      utteranceTimerRef.current = null;
+    }
+  };
+
+  const stopMediaTracks = () => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+  };
 
   useEffect(() => {
     setMicSupported(isSpeechRecognitionSupported());
+    setTtsVoiceStatus(getAvailableVoiceStatus());
+    const unsubscribeVoices = onVoicesChanged(() => {
+      setTtsVoiceStatus(getAvailableVoiceStatus());
+    });
     void api
       .getVoiceStatus()
       .then((status) => {
@@ -185,16 +255,63 @@ export function VoiceAssistant({
         }
       })
       .catch(() => null);
+
+    // Cleanup only on component unmount — never on state re-renders
+    return () => {
+      unsubscribeVoices();
+      sessionTokenRef.current += 1;
+      clearMicTimers();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore abort errors during unmount
+        }
+        recognitionRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore stop errors during unmount
+        }
+      }
+      stopMediaTracks();
+    };
   }, []);
 
   const speakNativeReply = (text: string, lang: LanguageCode, force = false) => {
-    const speakRes = speakText(text, lang, force || voiceRepliesEnabled);
-    if (!speakRes.spoken && speakRes.reason === "missing_regional_voice") {
-      const langLabel =
-        LANGUAGE_OPTIONS.find((l) => l.code === lang)?.label || lang;
-      setTtsNotice(
-        `${langLabel} browser TTS voice pack is not installed on this device — showing native script response instead of speaking English.`
-      );
+    const langLabel =
+      LANGUAGE_OPTIONS.find((l) => l.code === lang)?.label || lang;
+    setTtsVoiceStatus(getAvailableVoiceStatus());
+    setTtsPlaybackInfo(null);
+
+    const speakRes = speakText(text, lang, force || voiceRepliesEnabled, {
+      onStart: (voiceName) => {
+        setTtsNotice(null);
+        setTtsPlaybackInfo(`Spoken in ${langLabel} (${voiceName})`);
+      },
+      onError: () => {
+        setTtsPlaybackInfo(null);
+        setTtsNotice(
+          `${langLabel} browser TTS playback could not start — showing ${langLabel} text response fallback (audio not spoken).`
+        );
+      },
+    });
+
+    if (!speakRes.spoken) {
+      setTtsPlaybackInfo(null);
+      if (speakRes.reason === "disabled") {
+        setTtsNotice(
+          force
+            ? "Voice replies are disabled in settings — showing text response fallback (audio not spoken)."
+            : null
+        );
+      } else {
+        setTtsNotice(
+          `${langLabel} browser TTS voice pack is unavailable on this device — showing ${langLabel} text response fallback (audio not spoken).`
+        );
+      }
     } else {
       setTtsNotice(null);
     }
@@ -213,6 +330,7 @@ export function VoiceAssistant({
     if (response.executed_action === "prices_updated") {
       setPendingContext(null);
       setResult(null);
+      setEditablePrices([]);
       setEditingPrices(false);
       setClarificationAttempt(0);
       const bLog = response.action_result?.broadcast_log as BroadcastLog | undefined;
@@ -252,6 +370,7 @@ export function VoiceAssistant({
     if (response.executed_action === "cancelled") {
       setPendingContext(null);
       setResult(null);
+      setEditablePrices([]);
       setEditingPrices(false);
       setClarificationAttempt(0);
       setActionFeedback({
@@ -282,15 +401,16 @@ export function VoiceAssistant({
       | "text_fallback"
       | "whisper_local" = "text_fallback",
     role: "auto" | "shopkeeper" | "customer" = "auto",
-    activePending: VoicePendingContext | null = pendingContext
-  ) => {
+    activePending: VoicePendingContext | null = pendingContextRef.current
+  ): Promise<boolean> => {
     const trimmed = text.trim();
     if (!trimmed) {
       setErrorMsg("Please speak or enter a command first.");
-      return;
+      setMicState("error");
+      return false;
     }
 
-    const activeLang = overrideLang || language;
+    const activeLang = overrideLang || languageRef.current;
     setProcessing(true);
     setErrorMsg(null);
     setBroadcastBanner(null);
@@ -301,180 +421,493 @@ export function VoiceAssistant({
         transcript: trimmed,
         language: activeLang,
         role,
-        customer_name: selectedCustomer || "Walk-in Customer",
-        clarification_attempt: clarificationAttempt,
+        customer_name: selectedCustomerRef.current || "Walk-in Customer",
+        clarification_attempt: clarificationAttemptRef.current,
         audio_source: source,
         session_id: sessionId,
         pending_context: activePending,
       });
       await applyVoiceResponse(response, activeLang);
+      if (source === "browser_stt" || source === "whisper_local") {
+        setMicState("success");
+        setRecordingStatus("Voice command processed.");
+      }
+      return true;
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to process voice command."
       );
+      if (source === "browser_stt" || source === "whisper_local") {
+        setMicState("error");
+        setRecordingStatus("Could not interpret voice command.");
+      }
+      return false;
     } finally {
       setProcessing(false);
     }
   };
 
   const startWhisperAudioRecording = async () => {
+    logVoiceDebug("microphone button clicked", { mode: "whisper_audio" });
     if (
       typeof navigator === "undefined" ||
       !navigator.mediaDevices?.getUserMedia ||
       typeof MediaRecorder === "undefined"
     ) {
-      setRecordingStatus(
-        "Audio recording unavailable in this browser — falling back to Browser Speech / Demo Mode."
-      );
-      setCaptureMode("browser_stt");
+      const msg =
+        "MediaRecorder audio capture is unavailable in this browser. Use Demo Mode or Text Fallback.";
+      setMicState("error");
+      setMicErrorCode("mediarecorder-unsupported");
+      setRecordingStatus(msg);
+      setErrorMsg(msg);
       return;
     }
 
+    const token = ++sessionTokenRef.current;
+    setMicState("requesting_permission");
+    setOfferWhisperFallback(false);
+    setMicErrorCode(null);
+    setMicAudioActive(false);
+    setMicSpeechDetected(false);
+    setErrorMsg(null);
+    setRecordingStatus("Requesting microphone permission...");
+    logVoiceDebug("permission requested", { mode: "whisper_audio" });
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (token !== sessionTokenRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      logVoiceDebug("permission granted", { mode: "whisper_audio" });
+
+      mediaStreamRef.current = stream;
       const recorder = new MediaRecorder(stream);
       audioChunksRef.current = [];
       mediaRecorderRef.current = recorder;
+
+      recorder.onstart = () => {
+        if (token !== sessionTokenRef.current) return;
+        setMicState("listening");
+        setMicAudioActive(true);
+        logVoiceDebug("recognition started", { mode: "whisper_audio" });
+        logVoiceDebug("audio started", { mode: "whisper_audio" });
+        setRecordingStatus("Listening... Speak now (tap Stop when finished)");
+      };
 
       recorder.ondataavailable = (evt) => {
         if (evt.data.size > 0) audioChunksRef.current.push(evt.data);
       };
 
+      recorder.onerror = () => {
+        stopMediaTracks();
+        mediaRecorderRef.current = null;
+        setMicState("error");
+        setMicAudioActive(false);
+        setMicErrorCode("recorder-error");
+        const msg = "Audio recording failed. Demo Mode & Text Fallback remain active.";
+        logVoiceDebug("recognition error", { error: "recorder-error" });
+        setRecordingStatus(msg);
+        setErrorMsg(msg);
+      };
+
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        setIsListening(false);
+        stopMediaTracks();
+        mediaRecorderRef.current = null;
+        setMicAudioActive(false);
+        logVoiceDebug("recognition ended", { mode: "whisper_audio" });
         const audioBlob = new Blob(audioChunksRef.current, {
           type: recorder.mimeType || "audio/webm",
         });
         if (audioBlob.size === 0) {
-          setRecordingStatus("No audio captured. Try again or use Demo Mode.");
+          setMicState("error");
+          setMicErrorCode("empty-audio");
+          const msg = "No audio captured (empty-audio). Tap Mic to try again or use Demo Mode.";
+          setRecordingStatus(msg);
+          setErrorMsg(msg);
           return;
         }
+        setMicState("processing");
         setProcessing(true);
-        setRecordingStatus("Transcribing audio via local Whisper endpoint...");
+        setRecordingStatus("Uploading & transcribing via Local Whisper...");
         try {
+          const activeLang = languageRef.current;
           const res = await api.transcribeAudio(audioBlob, {
-            language,
+            language: activeLang,
             session_id: sessionId,
-            customer_name: selectedCustomer,
+            customer_name: selectedCustomerRef.current,
+            pending_context: pendingContextRef.current,
+          });
+          logVoiceDebug("transcript received", {
+            transcript: res.transcript,
+            engine: res.engine,
           });
           setTranscriptInput(res.transcript);
           setRecordingStatus(`Transcribed (${res.engine})`);
           if (res.parsed_response) {
-            await applyVoiceResponse(res.parsed_response, language);
+            await applyVoiceResponse(res.parsed_response, activeLang);
+            setMicState("success");
           } else {
-            await handleAnalyze(res.transcript, language, "whisper_local", "auto");
+            await handleAnalyze(res.transcript, activeLang, "whisper_local", "auto");
           }
         } catch (err) {
-          setRecordingStatus(
-            "Local Whisper unavailable — switch to Browser Speech or use Demo Mode."
-          );
-          setErrorMsg(
+          setMicState("error");
+          const apiErr = err instanceof ApiError ? err : null;
+          const rawMsg =
             err instanceof Error
               ? err.message
-              : "Audio transcription failed; Browser Speech & Demo Mode remain available."
-          );
+              : "Audio transcription failed; Browser Speech & Demo Mode remain available.";
+
+          if (apiErr?.isNetworkError || /failed to fetch/i.test(rawMsg)) {
+            setMicErrorCode("network-error");
+            setRecordingStatus(
+              "Cannot reach backend transcription server — check FastAPI on port 8000, or use Browser Speech / Demo Mode."
+            );
+          } else if (apiErr?.status === 503) {
+            setMicErrorCode("whisper-unavailable");
+            setRecordingStatus(
+              "Local Whisper unavailable — switch to Browser Speech, Demo Mode, or Text Fallback."
+            );
+          } else if (apiErr?.status === 422) {
+            setMicErrorCode("no-speech");
+            setRecordingStatus(
+              "No speech detected in the audio clip — tap Mic and speak clearly, or use Demo Mode."
+            );
+          } else if (apiErr?.status === 400) {
+            setMicErrorCode("invalid-audio");
+            setRecordingStatus(
+              "Could not decode recorded audio — tap Mic to record again or use Demo Mode."
+            );
+          } else {
+            setMicErrorCode("transcription-error");
+            setRecordingStatus(
+              "Audio transcription error — check details below or switch to Browser Speech / Demo Mode."
+            );
+          }
+          setErrorMsg(rawMsg);
         } finally {
           setProcessing(false);
         }
       };
 
-      recorder.start();
-      setIsListening(true);
-      setErrorMsg(null);
-      setRecordingStatus("Recording audio clip... Tap Mic to stop & transcribe.");
-    } catch {
-      setIsListening(false);
-      setRecordingStatus(
-        "Microphone permission denied or unavailable. Demo Mode & text input remain active."
-      );
+      recorder.start(250);
+    } catch (err) {
+      stopMediaTracks();
+      setMicState("error");
+      const errName = err instanceof Error ? err.name : "";
+      const code =
+        errName === "NotAllowedError" || errName === "PermissionDeniedError"
+          ? "not-allowed"
+          : errName === "NotFoundError" || errName === "DevicesNotFoundError"
+            ? "audio-capture"
+            : errName || "mic-error";
+      setMicErrorCode(code);
+      logVoiceDebug("recognition error", { error: code, errName });
+      const msg =
+        code === "not-allowed"
+          ? "Microphone Permission Blocked (not-allowed): Click the lock/tune icon next to the URL bar → Microphone → Allow, then reload."
+          : code === "audio-capture"
+            ? "No microphone device detected (audio-capture). Demo Mode & Text Fallback remain active."
+            : `Could not access microphone (${code}). Demo Mode & Text Fallback remain active.`;
+      setRecordingStatus(msg);
+      setErrorMsg(msg);
     }
   };
 
-  const toggleMicrophone = () => {
-    if (isListening) {
+  const toggleMicrophone = async () => {
+    logVoiceDebug("microphone button clicked", {
+      micState,
+      captureMode,
+      language: languageRef.current,
+    });
+
+    // Prevent duplicate overlapping starts while requesting permission or processing
+    if (micState === "requesting_permission" || micState === "processing" || processing) {
+      return;
+    }
+
+    // Stop active session cleanly if currently listening
+    if (micState === "listening") {
+      clearMicTimers();
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        setMicState("processing");
+        setRecordingStatus("Finishing recording...");
         mediaRecorderRef.current.stop();
         return;
       }
       if (recognitionRef.current) {
-        recognitionRef.current.stop();
-        setIsListening(false);
-        setRecordingStatus("Stopped listening.");
+        setMicState("processing");
+        setRecordingStatus("Finishing speech capture...");
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          recognitionRef.current = null;
+          setMicState("idle");
+        }
         return;
       }
     }
 
     if (captureMode === "whisper_audio") {
-      void startWhisperAudioRecording();
+      await startWhisperAudioRecording();
       return;
     }
 
-    const recognition = createSpeechRecognition(language);
+    if (!isSpeechRecognitionSupported()) {
+      setMicSupported(false);
+      setMicState("error");
+      setMicErrorCode("unsupported");
+      setOfferWhisperFallback(true);
+      const msg =
+        "Browser SpeechRecognition is not supported in this browser (unsupported). Use MediaRecorder Local Whisper, Demo Mode, or Text Fallback.";
+      logVoiceDebug("recognition error", { error: "unsupported" });
+      setRecordingStatus(msg);
+      setErrorMsg(msg);
+      return;
+    }
+
+    const token = ++sessionTokenRef.current;
+    setMicState("requesting_permission");
+    setOfferWhisperFallback(false);
+    setMicErrorCode(null);
+    setMicAudioActive(false);
+    setMicSpeechDetected(false);
+    setErrorMsg(null);
+    setRecordingStatus("Requesting microphone permission...");
+    logVoiceDebug("permission requested", { mode: "browser_stt" });
+
+    const perm = await requestMicrophonePermission();
+    if (token !== sessionTokenRef.current) {
+      return;
+    }
+    if (!perm.granted) {
+      setMicState("error");
+      setMicErrorCode(perm.code || "not-allowed");
+      setOfferWhisperFallback(perm.reason !== "not_found");
+      const msg =
+        perm.message ||
+        "Microphone Permission Blocked (not-allowed). Demo Mode & Text Fallback remain active.";
+      logVoiceDebug("recognition error", { error: perm.code || "not-allowed" });
+      setRecordingStatus(msg);
+      setErrorMsg(msg);
+      return;
+    }
+
+    // Abort any lingering instance before starting a fresh session
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+
+    const recognition = createSpeechRecognition(languageRef.current);
     if (!recognition) {
       setMicSupported(false);
-      setRecordingStatus(
-        "Browser speech recognition unavailable here — use Demo Mode or type below."
-      );
+      setMicState("error");
+      setMicErrorCode("unsupported");
+      setOfferWhisperFallback(true);
+      const msg =
+        "Browser SpeechRecognition could not be created (unsupported) — try Local Whisper, Demo Mode, or Text Fallback.";
+      setRecordingStatus(msg);
+      setErrorMsg(msg);
       return;
     }
 
-    recognitionRef.current = recognition;
-    setErrorMsg(null);
-    setIsListening(true);
-    setRecordingStatus(
-      pendingContext
-        ? 'Listening for your voice reply ("Haan / Howdu / Aama" or "Nahi / Beda / Vendaam")...'
-        : "Listening... Speak clearly now."
-    );
+    logVoiceDebug("recognition initialized", {
+      lang: recognition.lang,
+      continuous: recognition.continuous,
+      interimResults: recognition.interimResults,
+    });
 
-    let finalTranscript = "";
-    let recognitionError: string | null = null;
+    recognitionRef.current = recognition;
+    hasErrorRef.current = false;
+    finalTranscriptRef.current = "";
+    latestTranscriptRef.current = "";
+
+    const resetSilenceTimeout = () => {
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => {
+        if (token !== sessionTokenRef.current || !recognitionRef.current) return;
+        hasErrorRef.current = true;
+        setMicErrorCode("no-speech");
+        const msg =
+          "Silence Timeout (no-speech): No speech was detected within 10s. Tap Mic and speak closer, or use Local Whisper / Demo Mode.";
+        logVoiceDebug("recognition error", { error: "no-speech (silence timeout)" });
+        setMicState("error");
+        setMicAudioActive(false);
+        setRecordingStatus(msg);
+        setErrorMsg(msg);
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }, 10000);
+    };
+
+    recognition.onstart = () => {
+      if (token !== sessionTokenRef.current) return;
+      logVoiceDebug("recognition started", { lang: recognition.lang });
+      setMicState("listening");
+      setRecordingStatus(
+        pendingContextRef.current
+          ? 'Listening... Say "Haan / Howdu / Aama" to confirm or "Nahi / Beda / Vendaam" to cancel'
+          : "Listening... Speak now"
+      );
+      resetSilenceTimeout();
+    };
+
+    recognition.onaudiostart = () => {
+      if (token !== sessionTokenRef.current) return;
+      setMicAudioActive(true);
+      logVoiceDebug("audio started");
+    };
+
+    recognition.onspeechstart = () => {
+      if (token !== sessionTokenRef.current) return;
+      setMicSpeechDetected(true);
+      logVoiceDebug("speech detected");
+      resetSilenceTimeout();
+      setRecordingStatus("Speech detected... Keep speaking");
+    };
+
     recognition.onresult = (event) => {
-      let combined = "";
+      if (token !== sessionTokenRef.current) return;
+      resetSilenceTimeout();
+
+      let finalized = "";
+      let interim = "";
       for (let i = 0; i < event.results.length; i += 1) {
-        combined += event.results[i][0].transcript;
+        const res = event.results[i];
+        const text = res[0]?.transcript || "";
+        if (res.isFinal) {
+          finalized += `${text} `;
+        } else {
+          interim += text;
+        }
       }
-      finalTranscript = combined;
+
+      if (finalized.trim()) {
+        finalTranscriptRef.current = finalized.trim();
+      }
+      const combined = `${finalized}${interim}`.trim();
+      latestTranscriptRef.current = combined;
       setTranscriptInput(combined);
+      logVoiceDebug("transcript received", {
+        finalized: finalized.trim(),
+        interim,
+      });
+
+      // After a finalized phrase, wait 1.8s for continuation before completing cleanly
+      if (utteranceTimerRef.current) clearTimeout(utteranceTimerRef.current);
+      if (finalized.trim() && !interim.trim()) {
+        utteranceTimerRef.current = setTimeout(() => {
+          if (token !== sessionTokenRef.current || !recognitionRef.current) return;
+          try {
+            recognitionRef.current.stop();
+          } catch {
+            // ignore
+          }
+        }, 1800);
+      }
     };
 
     recognition.onerror = (event) => {
-      recognitionError = event.error;
-      setIsListening(false);
-      const message =
-        event.error === "not-allowed" || event.error === "service-not-allowed"
-          ? "Microphone permission denied. Demo Mode & text input remain active."
-          : event.error === "audio-capture"
-            ? "No microphone device available. Demo Mode & text input remain active."
-            : event.error === "network"
-              ? "Browser speech service unreachable (network error). Demo Mode & text input remain active."
-              : `Microphone error (${event.error}). Demo Mode & text input remain active.`;
+      if (token !== sessionTokenRef.current) return;
+      clearMicTimers();
+      recognitionRef.current = null;
+      hasErrorRef.current = true;
+      setMicAudioActive(false);
+      setMicState("error");
+      setMicErrorCode(event.error);
+      logVoiceDebug("recognition error", {
+        error: event.error,
+        message: event.message || "",
+      });
+
+      let message = `SpeechRecognition error (${event.error})${
+        event.message ? `: ${event.message}` : ""
+      }. Demo Mode & Text Fallback remain active.`;
+
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        message =
+          `Microphone Permission Blocked (${event.error}): Allow microphone access in browser site settings (lock/tune icon in address bar), then reload. Or use Local Whisper / Demo Mode.`;
+        setOfferWhisperFallback(true);
+      } else if (event.error === "network") {
+        message =
+          "Browser Speech Service Network Error (network): Your mic permission worked, but this browser cannot reach Google's cloud SpeechRecognition service (common in Brave, Edge, or restricted networks). Record audio via MediaRecorder (Local Whisper) or use Demo Mode / Text Fallback.";
+        setOfferWhisperFallback(true);
+      } else if (event.error === "audio-capture") {
+        message =
+          "Audio Capture Error (audio-capture): No working microphone input device was captured. Check Windows Sound input device or close other apps using the mic.";
+        setOfferWhisperFallback(true);
+      } else if (event.error === "no-speech") {
+        message =
+          "No Speech Detected (no-speech): The microphone opened but heard no speech. Speak closer to the mic, or switch to MediaRecorder (Local Whisper) / Demo Mode.";
+        setOfferWhisperFallback(true);
+      } else if (event.error === "aborted") {
+        message =
+          "Speech Recognition Aborted (aborted): The browser stopped the session before capturing speech. Tap Mic to retry or use MediaRecorder (Local Whisper) / Demo Mode.";
+        setOfferWhisperFallback(true);
+      }
+
       setRecordingStatus(message);
       setErrorMsg(message);
     };
 
     recognition.onend = () => {
-      setIsListening(false);
-      if (recognitionError) {
+      if (token !== sessionTokenRef.current) return;
+      clearMicTimers();
+      recognitionRef.current = null;
+      setMicAudioActive(false);
+      logVoiceDebug("recognition ended", {
+        hadError: hasErrorRef.current,
+        capturedLength: (finalTranscriptRef.current || latestTranscriptRef.current).trim().length,
+      });
+
+      if (hasErrorRef.current) {
         return;
       }
-      if (finalTranscript.trim()) {
-        setRecordingStatus("Voice captured.");
-        void handleAnalyze(finalTranscript, language, "browser_stt", "auto");
-      } else {
-        setRecordingStatus(
-          "No speech detected from microphone. Tap Mic to retry, or use Demo Mode / text input."
+
+      const captured = (
+        finalTranscriptRef.current || latestTranscriptRef.current
+      ).trim();
+      if (captured) {
+        setMicState("processing");
+        setRecordingStatus("Processing captured voice command...");
+        void handleAnalyze(
+          captured,
+          languageRef.current,
+          "browser_stt",
+          "auto",
+          pendingContextRef.current
         );
+      } else {
+        setMicState("error");
+        setMicErrorCode("ended-no-transcript");
+        const msg =
+          "SpeechRecognition ended immediately without audio or transcript (ended-no-transcript). Check DevTools Console for [AwaazVoice] logs, or switch to MediaRecorder (Local Whisper) / Demo Mode.";
+        setOfferWhisperFallback(true);
+        setRecordingStatus(msg);
+        setErrorMsg(msg);
       }
     };
 
     try {
       recognition.start();
-    } catch {
-      setIsListening(false);
-      const fallbackMsg =
-        "Could not access microphone. Demo Mode & text input remain active.";
+    } catch (err) {
+      clearMicTimers();
+      recognitionRef.current = null;
+      setMicState("error");
+      const errName = err instanceof Error ? err.name : "start-failed";
+      setMicErrorCode(errName);
+      setOfferWhisperFallback(true);
+      logVoiceDebug("recognition error", { error: errName });
+      const fallbackMsg = `Could not start Browser SpeechRecognition (${errName}). Try MediaRecorder (Local Whisper), Demo Mode, or Text Fallback.`;
       setRecordingStatus(fallbackMsg);
       setErrorMsg(fallbackMsg);
     }
@@ -505,6 +938,7 @@ export function VoiceAssistant({
     if (!editablePrices.length) return;
     setSubmitting(true);
     setErrorMsg(null);
+    const activePending = pendingContextRef.current;
 
     try {
       const res = await api.confirmPrices({
@@ -523,7 +957,19 @@ export function VoiceAssistant({
       setBroadcastBanner(res.broadcast_log);
       setResult(null);
       setPendingContext(null);
+      setEditablePrices([]);
       setEditingPrices(false);
+      if (activePending) {
+        void api
+          .processVoice({
+            transcript: "Nahi",
+            language,
+            audio_source: "text_fallback",
+            session_id: sessionId,
+            pending_context: activePending,
+          })
+          .catch(() => null);
+      }
       speakNativeReply(res.voice_reply, language, false);
       await onDataChanged();
     } catch (err) {
@@ -537,6 +983,12 @@ export function VoiceAssistant({
 
   const handleCreateOrder = async (confirmImmediately: boolean) => {
     if (!result || !result.extracted_orders.length) return;
+    if (result.needs_clarification) {
+      setErrorMsg(
+        "Incomplete order cannot be confirmed as a complete bill. Repeat unclear item(s) or save for shopkeeper review."
+      );
+      return;
+    }
     setSubmitting(true);
     setErrorMsg(null);
 
@@ -571,23 +1023,22 @@ export function VoiceAssistant({
     setErrorMsg(null);
 
     try {
-      const reviewItems =
-        result.extracted_orders.length > 0
-          ? result.extracted_orders.map((i) => ({
-              product_id: i.product_id,
-              product_name: i.product_name,
-              quantity: i.quantity,
-              unit: i.unit,
-              unit_price: i.unit_price,
-              needs_clarification: false,
-            }))
-          : result.ambiguous_items.map((a) => ({
-              product_name: a.suggested_product || a.spoken_text,
-              quantity: a.suggested_quantity || 1,
-              unit: a.suggested_unit || "kg",
-              unit_price: 0,
-              needs_clarification: true,
-            }));
+      const resolvedReviewItems = result.extracted_orders.map((i) => ({
+        product_id: i.product_id,
+        product_name: i.product_name,
+        quantity: i.quantity,
+        unit: i.unit,
+        unit_price: i.unit_price,
+        needs_clarification: false,
+      }));
+      const unresolvedReviewItems = result.ambiguous_items.map((a) => ({
+        product_name: a.suggested_product || a.spoken_text,
+        quantity: a.suggested_quantity || 1,
+        unit: a.suggested_unit || "kg",
+        unit_price: 0,
+        needs_clarification: true,
+      }));
+      const reviewItems = [...resolvedReviewItems, ...unresolvedReviewItems];
 
       const order = await api.createOrder({
         customer_name: selectedCustomer || result.customer_name || "Walk-in Customer",
@@ -696,27 +1147,40 @@ export function VoiceAssistant({
                 className={`h-2.5 w-2.5 rounded-full ${
                   isListening
                     ? "animate-ping bg-rose-600"
-                    : processing
-                      ? "animate-pulse bg-blue-700"
-                      : "bg-emerald-500"
+                    : isRequestingPermission
+                      ? "animate-pulse bg-amber-500"
+                      : processing || micState === "processing"
+                        ? "animate-pulse bg-blue-700"
+                        : micState === "error"
+                          ? "bg-rose-500"
+                          : "bg-emerald-500"
                 }`}
               />
-              {isListening
-                ? captureMode === "whisper_audio"
-                  ? "Recording Audio Clip"
-                  : "Listening"
-                : processing
-                  ? "Processing"
-                  : "Mic Ready"}
+              {isRequestingPermission
+                ? "Requesting Permission"
+                : isListening
+                  ? captureMode === "whisper_audio"
+                    ? "Recording Audio Clip"
+                    : "Listening"
+                  : processing || micState === "processing"
+                    ? "Processing"
+                    : micState === "success"
+                      ? "Success"
+                      : micState === "error"
+                        ? "Mic Issue"
+                        : "Mic Ready"}
             </div>
 
             <button
               type="button"
-              onClick={toggleMicrophone}
-              className={`relative flex h-24 w-24 items-center justify-center rounded-full text-white shadow-lg transition-transform active:scale-95 ${
+              disabled={isRequestingPermission || processing}
+              onClick={() => void toggleMicrophone()}
+              className={`relative flex h-24 w-24 items-center justify-center rounded-full text-white shadow-lg transition-transform active:scale-95 disabled:cursor-wait disabled:opacity-75 ${
                 isListening
                   ? "animate-pulse bg-rose-600 ring-8 ring-rose-100"
-                  : "bg-blue-800 hover:bg-blue-900 ring-8 ring-blue-100"
+                  : isRequestingPermission
+                    ? "bg-amber-600 ring-8 ring-amber-100"
+                    : "bg-blue-800 hover:bg-blue-900 ring-8 ring-blue-100"
               }`}
               aria-label={isListening ? "Stop voice recording" : "Start voice recording"}
             >
@@ -737,15 +1201,60 @@ export function VoiceAssistant({
             )}
 
             <p className="mt-4 text-lg font-bold text-slate-900">
-              {isListening ? "Listening... Tap to Stop" : "Tap Mic to Speak"}
+              {isRequestingPermission
+                ? "Requesting microphone permission"
+                : isListening
+                  ? "Listening... Speak now"
+                  : micState === "processing"
+                    ? "Processing..."
+                    : "Tap Mic to Speak"}
             </p>
             <p className="mt-1 text-sm text-slate-600">
-              {captureMode === "whisper_audio"
-                ? "MediaRecorder audio upload → faster-whisper"
-                : micSupported
-                  ? "Browser Speech Recognition ready"
-                  : "Mic permission not needed for Demo Mode & Text"}
+              {isListening
+                ? micSpeechDetected
+                  ? "Audio & speech active — tap mic when finished"
+                  : micAudioActive
+                    ? "Mic audio active — speak now"
+                    : "Tap mic again when finished"
+                : captureMode === "whisper_audio"
+                  ? "MediaRecorder audio upload → faster-whisper"
+                  : micSupported
+                    ? "Browser Speech Recognition ready"
+                    : "Browser SpeechRecognition unsupported here — use MediaRecorder or Demo Mode"}
             </p>
+
+            {/* Exact error message displayed directly below the microphone */}
+            {micState === "error" && errorMsg && (
+              <div
+                role="alert"
+                className="mt-3 w-full rounded-2xl border border-rose-200 bg-rose-50 p-3 text-left text-xs text-rose-900"
+              >
+                <p className="font-bold uppercase tracking-wide text-rose-800">
+                  {micErrorCode ? `Error: ${micErrorCode}` : "Microphone Error"}
+                </p>
+                <p className="mt-1 leading-relaxed">{errorMsg}</p>
+                {captureMode !== "whisper_audio" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCaptureMode("whisper_audio");
+                      setOfferWhisperFallback(false);
+                      setMicErrorCode(null);
+                      setErrorMsg(null);
+                      setMicState("idle");
+                      setRecordingStatus(
+                        voiceStatus?.whisper_installed
+                          ? "Switched to MediaRecorder (Local Whisper) — tap Mic to record."
+                          : "Switched to MediaRecorder (Local Whisper) — optional faster-whisper required on backend; Demo Mode & Text Fallback also active."
+                      );
+                    }}
+                    className="mt-2 w-full rounded-xl border border-rose-300 bg-white px-3 py-1.5 text-center font-bold text-rose-900 hover:bg-rose-100"
+                  >
+                    Record Audio (Local Whisper Alternative)
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-col justify-between gap-4 lg:col-span-8">
@@ -825,8 +1334,15 @@ export function VoiceAssistant({
                   className="inline-flex min-h-12 items-center gap-2 rounded-2xl border border-slate-300 bg-white px-4 py-3 text-base font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   <Volume2 className="h-5 w-5 text-blue-700" />
-                  Replay Voice Reply
+                  {ttsVoiceStatus && !ttsVoiceStatus[language]
+                    ? "Try Voice Reply (Text Fallback Active)"
+                    : "Replay Voice Reply"}
                 </button>
+              )}
+              {ttsPlaybackInfo && (
+                <span className="text-xs font-semibold text-emerald-700">
+                  {ttsPlaybackInfo}
+                </span>
               )}
             </div>
 
@@ -879,9 +1395,30 @@ export function VoiceAssistant({
         )}
 
         {errorMsg && (
-          <div className="mt-4 flex items-center gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-base font-medium text-rose-800">
-            <AlertTriangle className="h-5 w-5 shrink-0" />
-            <span>{errorMsg}</span>
+          <div className="mt-4 flex flex-col gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-base font-medium text-rose-800 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+            {offerWhisperFallback && captureMode !== "whisper_audio" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCaptureMode("whisper_audio");
+                  setOfferWhisperFallback(false);
+                  setErrorMsg(null);
+                  setMicState("idle");
+                  setRecordingStatus(
+                    voiceStatus?.whisper_installed
+                      ? "Switched to Local Whisper — tap Mic to record an audio clip."
+                      : "Switched to Local Whisper mode (optional faster-whisper required on backend; Demo Mode & Text Fallback also work)."
+                  );
+                }}
+                className="shrink-0 rounded-xl border border-rose-300 bg-white px-3.5 py-2 text-sm font-bold text-rose-900 hover:bg-rose-100"
+              >
+                Use Local Whisper ({voiceStatus?.whisper_installed ? "Ready" : "Optional"})
+              </button>
+            )}
           </div>
         )}
 
@@ -973,23 +1510,42 @@ export function VoiceAssistant({
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-indigo-800">
-                    Voice Confirmation Active — No Button Required
+                    {result.needs_clarification
+                      ? "Clarification Active — Repeat Unclear Item"
+                      : "Voice Confirmation Active — No Button Required"}
                   </p>
                   <p className="mt-0.5 text-sm font-semibold text-indigo-950">
-                    Speak or tap a voice reply below to confirm, edit, or cancel.
+                    {result.needs_clarification
+                      ? "Speak or type the unclear item (e.g. '2 kilo tamatar') to complete the order, or cancel."
+                      : "Speak or tap a voice reply below to confirm, edit, or cancel."}
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={toggleMicrophone}
-                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-indigo-700 px-4 py-2 text-sm font-bold text-white hover:bg-indigo-800"
+                  disabled={isRequestingPermission || processing}
+                  onClick={() => void toggleMicrophone()}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-indigo-700 px-4 py-2 text-sm font-bold text-white hover:bg-indigo-800 disabled:opacity-60"
                 >
                   <Mic className="h-4 w-4" />
-                  Reply by Voice
+                  {isListening ? "Stop Mic" : "Reply by Voice"}
                 </button>
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
-                {VOICE_REPLY_CHIPS[language].map((chip) => (
+                {VOICE_REPLY_CHIPS[language]
+                  .filter(
+                    (chip) =>
+                      !result.needs_clarification ||
+                      chip.tone === "cancel" ||
+                      result.ambiguous_items.some(
+                        (a) =>
+                          a.missing_field === "new_product_approval" ||
+                          (a.suggested_product_id !== null &&
+                            a.suggested_product_id !== undefined &&
+                            a.suggested_price !== null &&
+                            a.suggested_price !== undefined)
+                      )
+                  )
+                  .map((chip) => (
                   <button
                     key={chip.label}
                     type="button"
@@ -1059,9 +1615,22 @@ export function VoiceAssistant({
                     <button
                       type="button"
                       onClick={() => {
+                        const activePending = pendingContextRef.current;
                         setResult(null);
                         setPendingContext(null);
+                        setEditablePrices([]);
                         setClarificationAttempt(0);
+                        if (activePending) {
+                          void api
+                            .processVoice({
+                              transcript: "Nahi",
+                              language,
+                              audio_source: "text_fallback",
+                              session_id: sessionId,
+                              pending_context: activePending,
+                            })
+                            .catch(() => null);
+                        }
                       }}
                       className="min-h-11 rounded-2xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700"
                     >
@@ -1089,6 +1658,9 @@ export function VoiceAssistant({
                 {editablePrices.map((item, idx) => (
                   <div
                     key={`${item.product_name}-${idx}`}
+                    data-testid="extracted-price-card"
+                    data-product={item.product_name}
+                    data-price={item.price}
                     className="flex items-center justify-between rounded-2xl border border-slate-200 p-4"
                   >
                     <div>
@@ -1167,9 +1739,23 @@ export function VoiceAssistant({
                 <button
                   type="button"
                   onClick={() => {
+                    const activePending = pendingContextRef.current;
                     setResult(null);
                     setPendingContext(null);
+                    setEditablePrices([]);
                     setEditingPrices(false);
+                    setClarificationAttempt(0);
+                    if (activePending) {
+                      void api
+                        .processVoice({
+                          transcript: "Nahi",
+                          language,
+                          audio_source: "text_fallback",
+                          session_id: sessionId,
+                          pending_context: activePending,
+                        })
+                        .catch(() => null);
+                    }
                     setActionFeedback({
                       type: "cancelled",
                       message: "Cancelled — prices were NOT published or saved.",
@@ -1221,7 +1807,9 @@ export function VoiceAssistant({
                         colSpan={3}
                         className="px-4 py-3.5 text-lg font-bold text-blue-950"
                       >
-                        Calculated Total ({selectedCustomer})
+                        {result.needs_clarification
+                          ? `Partial Subtotal — Incomplete Order (${selectedCustomer})`
+                          : `Calculated Total (${selectedCustomer})`}
                       </td>
                       <td className="px-4 py-3.5 text-right text-2xl font-extrabold text-blue-900">
                         {formatRupees(result.calculated_total)}

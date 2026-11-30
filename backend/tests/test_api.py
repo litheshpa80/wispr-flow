@@ -545,6 +545,27 @@ def test_phase5_audio_transcribe_endpoint_and_provider_status(
     assert ok_data["parsed_response"]["customer_name"] == "Ramesh Gupta"
     assert len(ok_data["parsed_response"]["extracted_orders"]) == 2
 
+    # Invalid / undecodable audio raises AudioDecodeError -> HTTP 400 with CORS headers preserved
+    from app.services.speech_service import AudioDecodeError
+
+    def raise_decode_error(*args, **kwargs):
+        raise AudioDecodeError("Corrupt audio stream")
+
+    monkeypatch.setattr(
+        WhisperSpeechAdapter, "transcribe_audio_bytes", raise_decode_error
+    )
+    bad_res = client.post(
+        "/api/voice/transcribe",
+        headers={"Origin": "http://localhost:3000"},
+        data={"language": "hi"},
+        files={"file": ("bad.webm", b"NOTAUDIO", "audio/webm")},
+    )
+    assert bad_res.status_code == 400
+    assert bad_res.headers.get("access-control-allow-origin") in (
+        "*",
+        "http://localhost:3000",
+    )
+
 
 def test_fresh_order_command_not_hijacked_by_pending_price_session(client: TestClient):
     sid = "session-no-hijack"
@@ -593,3 +614,338 @@ def test_safe_demo_seed_reset_guard(client: TestClient):
     assert reset_res["orders"] == 2
     assert reset_res["backup_path"] is not None
     assert Path(reset_res["backup_path"]).exists()
+
+
+def test_multilingual_word_orders_and_english_in_hindi_mode(client: TestClient):
+    before_products = {p["name"]: p["price"] for p in client.get("/api/products").json()}
+
+    # 1. Comma between item and price ("Tomato, 35 Rupees per kilo, Aloo, 25 Rupees per kilo.") in Hindi mode
+    comma_res = client.post(
+        "/api/voice/process",
+        json={
+            "transcript": "Tomato, 35 Rupees per kilo, Aloo, 25 Rupees per kilo.",
+            "language": "hi",
+            "audio_source": "whisper_local",
+        },
+    )
+    assert comma_res.status_code == 200
+    comma_data = comma_res.json()
+    assert comma_data["intent"] == "price_update"
+    assert comma_data["requires_confirmation"] is True
+    assert comma_data["ambiguous_items"] == []
+    by_name = {p["product_name"]: p for p in comma_data["extracted_prices"]}
+    assert by_name["Tomato"]["price"] == 35.0
+    assert by_name["Tomato"]["unit"] == "kg"
+    assert by_name["Potato"]["price"] == 25.0
+    assert by_name["Potato"]["unit"] == "kg"
+
+    # Prices must NOT be updated silently before confirmation
+    still_unchanged = {p["name"]: p["price"] for p in client.get("/api/products").json()}
+    assert still_unchanged["Tomato"] == before_products["Tomato"]
+    assert still_unchanged["Potato"] == before_products["Potato"]
+
+    # 2. English input accepted across Hindi, Kannada, and Tamil UI language preferences
+    for lang in ("hi", "kn", "ta"):
+        en_res = client.post(
+            "/api/voice/process",
+            json={
+                "transcript": "Tomato 35 rupees per kilo, potato 25 rupees per kilo.",
+                "language": lang,
+            },
+        )
+        assert en_res.status_code == 200
+        en_data = en_res.json()
+        assert en_data["intent"] == "price_update"
+        assert en_data["ambiguous_items"] == []
+        items = {p["product_name"]: p for p in en_data["extracted_prices"]}
+        assert items["Tomato"]["price"] == 35.0
+        assert items["Potato"]["price"] == 25.0
+
+    # 3. Natural filler sentence ("Today mango is 35 rupees a kilo, aloo is 25 rupees a kilo.")
+    mango_res = client.post(
+        "/api/voice/process",
+        json={
+            "transcript": "Today mango is 35 rupees a kilo, aloo is 25 rupees a kilo.",
+            "language": "hi",
+        },
+    )
+    assert mango_res.status_code == 200
+    mango_data = mango_res.json()
+    assert mango_data["intent"] == "price_update"
+    assert len(mango_data["extracted_prices"]) == 1
+    assert mango_data["extracted_prices"][0]["product_name"] == "Potato"
+    assert mango_data["extracted_prices"][0]["price"] == 25.0
+    assert len(mango_data["ambiguous_items"]) == 1
+    assert mango_data["ambiguous_items"][0]["suggested_product"] == "Mango"
+    assert mango_data["ambiguous_items"][0]["suggested_price"] == 35.0
+    assert mango_data["ambiguous_items"][0]["missing_field"] == "new_product_approval"
+
+    # 4. Reversed word order with and without commas, sentence periods, + pyaaz alias
+    for phrase in (
+        "35 rupees kilo tomato, 25 rupees kilo potato.",
+        "35 rupees kilo tomato 25 rupees kilo potato",
+        "Tomato, 35 rupees per kilo. Aloo, 25 rupee.",
+    ):
+        rev_res = client.post(
+            "/api/voice/process",
+            json={"transcript": phrase, "language": "hi"},
+        )
+        assert rev_res.status_code == 200
+        rev_data = rev_res.json()
+        assert rev_data["intent"] == "price_update"
+        assert rev_data["ambiguous_items"] == []
+        rev_items = {p["product_name"]: p for p in rev_data["extracted_prices"]}
+        assert rev_items["Tomato"]["price"] == 35.0
+        assert rev_items["Potato"]["price"] == 25.0
+
+    pyaaz_res = client.post(
+        "/api/voice/process",
+        json={"transcript": "Pyaaz 40 rupees per kilo", "language": "hi"},
+    )
+    assert pyaaz_res.status_code == 200
+    assert pyaaz_res.json()["extracted_prices"][0]["product_name"] == "Onion"
+    assert pyaaz_res.json()["extracted_prices"][0]["price"] == 40.0
+
+    # 5. Pure valid price phrase without item name must NOT be classified as unknown_item
+    price_only_res = client.post(
+        "/api/voice/process",
+        json={"transcript": "35 Rupees per kilo", "language": "hi"},
+    )
+    assert price_only_res.status_code == 200
+    po_data = price_only_res.json()
+    assert len(po_data["ambiguous_items"]) == 1
+    assert po_data["ambiguous_items"][0]["missing_field"] == "product"
+
+
+def test_customer_order_incomplete_safety_and_multilingual_orders(client: TestClient):
+    # Set baseline catalog prices for this scenario: Tomato = 20, Potato = 25
+    confirm_prices = client.post(
+        "/api/prices/confirm",
+        json={
+            "items": [
+                {"product_name": "Tomato", "price": 20, "unit": "kg"},
+                {"product_name": "Potato", "price": 25, "unit": "kg"},
+            ],
+            "language": "hi",
+            "broadcast_to_customers": False,
+            "confirmed_by_shopkeeper": True,
+        },
+    )
+    assert confirm_prices.status_code == 200
+
+    orders_before = len(client.get("/api/orders").json())
+    sid = "session-plums-aloo-guard"
+
+    # 1. Exact misrecognized phrase: "Send me 2 Kilo Plums and 1 Kilo Aloo."
+    #    - Must NOT silently substitute Plums -> Tomato
+    #    - Must extract Potato (1 kg x 25 = 25) and flag Plums (2 kg) for clarification
+    step1 = client.post(
+        "/api/voice/process",
+        json={
+            "transcript": "Send me 2 Kilo Plums and 1 Kilo Aloo.",
+            "language": "hi",
+            "customer_name": "Anita Sharma",
+            "session_id": sid,
+            "audio_source": "whisper_local",
+        },
+    )
+    assert step1.status_code == 200
+    d1 = step1.json()
+    assert d1["intent"] == "place_order"
+    assert d1["needs_clarification"] is True
+    assert d1["conversation_state"] == "awaiting_clarification"
+    assert d1["calculated_total"] == 25.0
+    assert len(d1["extracted_orders"]) == 1
+    assert d1["extracted_orders"][0]["product_name"] == "Potato"
+    assert d1["extracted_orders"][0]["subtotal"] == 25.0
+    assert len(d1["ambiguous_items"]) == 1
+    assert d1["ambiguous_items"][0]["suggested_product"] == "Plums"
+    assert d1["ambiguous_items"][0]["missing_field"] == "unknown_item"
+
+    # 2. Saying "Haan" while Plums is still unresolved must NOT confirm an incomplete ₹25 bill
+    attempt_confirm = client.post(
+        "/api/voice/process",
+        json={"transcript": "Haan", "language": "hi", "session_id": sid},
+    )
+    assert attempt_confirm.status_code == 200
+    ac_data = attempt_confirm.json()
+    assert ac_data["needs_clarification"] is True
+    assert ac_data["executed_action"] is None
+    assert len(client.get("/api/orders").json()) == orders_before
+
+    # Direct API attempt to confirm an incomplete order must also be rejected (HTTP 400)
+    bad_bill = client.post(
+        "/api/orders",
+        json={
+            "customer_name": "Anita Sharma",
+            "items": [
+                {"product_name": "Potato", "quantity": 1, "unit": "kg", "unit_price": 25},
+                {"product_name": "Plums", "quantity": 2, "unit": "kg", "unit_price": 0, "needs_clarification": True},
+            ],
+            "status": "confirmed",
+        },
+    )
+    assert bad_bill.status_code == 400
+
+    # 3. Customer clarifies missed item ("2 kilo tamatar") -> merges with Potato (₹25) + Tomato (₹40) = ₹65
+    clarify_res = client.post(
+        "/api/voice/process",
+        json={"transcript": "2 kilo tamatar", "language": "hi", "session_id": sid},
+    )
+    assert clarify_res.status_code == 200
+    cd = clarify_res.json()
+    assert cd["intent"] == "place_order"
+    assert cd["needs_clarification"] is False
+    assert cd["conversation_state"] == "awaiting_confirmation"
+    assert cd["calculated_total"] == 65.0
+    by_name = {i["product_name"]: i for i in cd["extracted_orders"]}
+    assert by_name["Tomato"]["quantity"] == 2.0
+    assert by_name["Tomato"]["subtotal"] == 40.0
+    assert by_name["Potato"]["quantity"] == 1.0
+    assert by_name["Potato"]["subtotal"] == 25.0
+
+    # Confirm complete ₹65 order
+    final_confirm = client.post(
+        "/api/voice/process",
+        json={"transcript": "Haan", "language": "hi", "session_id": sid},
+    )
+    assert final_confirm.status_code == 200
+    fc = final_confirm.json()
+    assert fc["executed_action"] == "order_confirmed"
+    assert fc["action_result"]["total_amount"] == 65.0
+
+    # 4. Multilingual Hinglish, Hindi, Kannada, Tamil customer orders (Tomato ₹40 + Potato ₹25 = ₹65)
+    for lang, phrase in [
+        ("hi", "Send me 2 kilo tomato and 1 kilo aloo."),
+        ("hi", "2 kilo tamatar aur 1 kilo aloo bhejo."),
+        ("hi", "2 Kilo Tamatar or 1 Kilo Aloo Bhejo."),
+        ("hi", "दो किलो टमाटर और एक किलो आलू भेजो"),
+        ("kn", "2 kilo tomato kalisi, 1 kilo alugadde."),
+        ("ta", "2 kilo thakkali anuppunga, 1 kilo urulaikizhangu."),
+        ("ta", "2 Kilo Thakkali and Upunga, 1 Kilo Urulaikizhangu."),
+    ]:
+        res = client.post(
+            "/api/voice/process",
+            json={"transcript": phrase, "language": lang, "customer_name": "Walk-in Customer"},
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["intent"] == "place_order"
+        assert data["needs_clarification"] is False
+        assert data["calculated_total"] == 65.0
+        items = {i["product_name"]: i for i in data["extracted_orders"]}
+        assert items["Tomato"]["subtotal"] == 40.0
+        assert items["Potato"]["subtotal"] == 25.0
+
+    # 5. Onion / Pyaaz order
+    onion_res = client.post(
+        "/api/voice/process",
+        json={"transcript": "1 kilo pyaaz bhejo", "language": "hi"},
+    )
+    assert onion_res.status_code == 200
+    assert onion_res.json()["extracted_orders"][0]["product_name"] == "Onion"
+
+
+def test_clarification_soft_mango_does_not_substitute_and_preserves_potato(
+    client: TestClient, monkeypatch
+):
+    from app.services.speech_service import WhisperSpeechAdapter
+
+    # Ensure Tomato = 20, Potato = 25 in test DB
+    client.post(
+        "/api/prices/confirm",
+        json={
+            "items": [
+                {"product_name": "Tomato", "price": 20, "unit": "kg"},
+                {"product_name": "Potato", "price": 25, "unit": "kg"},
+            ],
+            "language": "hi",
+            "broadcast_to_customers": False,
+            "confirmed_by_shopkeeper": True,
+        },
+    )
+
+    sid = "session-soft-mango-clarify"
+    # 1. Initial order: "Send 2 Kilo plums and 1 Kilo Aloo."
+    step1 = client.post(
+        "/api/voice/process",
+        json={
+            "transcript": "Send 2 Kilo plums and 1 Kilo Aloo.",
+            "language": "hi",
+            "customer_name": "Anita Sharma",
+            "session_id": sid,
+            "audio_source": "whisper_local",
+        },
+    )
+    assert step1.status_code == 200
+    s1 = step1.json()
+    assert s1["needs_clarification"] is True
+    assert s1["extracted_orders"][0]["product_name"] == "Potato"
+    assert s1["extracted_orders"][0]["subtotal"] == 25.0
+    assert s1["ambiguous_items"][0]["suggested_product"] == "Plums"
+
+    # 2. Whisper misrecognizes clarification reply as "2 kg soft mango" via /api/voice/transcribe
+    #    - Verify pending_context & clarification vocabulary hints reach Whisper
+    #    - Verify "soft mango" is NOT mapped to Tomato
+    #    - Verify clarification remains active AND original Potato (₹25) is preserved!
+    captured_prompts = []
+
+    def mock_transcribe_soft_mango(self, audio_bytes, language, filename=None, initial_prompt=None):
+        captured_prompts.append((language, initial_prompt or ""))
+        return "2 kg soft mango"
+
+    monkeypatch.setattr(WhisperSpeechAdapter, "transcribe_audio_bytes", mock_transcribe_soft_mango)
+    import json as _json
+
+    step2 = client.post(
+        "/api/voice/transcribe",
+        data={
+            "language": "hi",
+            "process_command": "true",
+            "session_id": sid,
+            "pending_context": _json.dumps(s1["pending_context"]),
+        },
+        files={"file": ("clarify1.webm", b"FAKEAUDIO1", "audio/webm")},
+    )
+    assert step2.status_code == 200
+    s2_parsed = step2.json()["parsed_response"]
+    assert captured_prompts and captured_prompts[-1][0] == "hi"
+    assert "tamatar" in captured_prompts[-1][1].lower()
+    assert "aloo" in captured_prompts[-1][1].lower()
+    assert "pyaaz" in captured_prompts[-1][1].lower()
+    assert "clarification mode active" in captured_prompts[-1][1].lower()
+
+    assert s2_parsed["needs_clarification"] is True
+    assert s2_parsed["conversation_state"] == "awaiting_clarification"
+    assert s2_parsed["ambiguous_items"][0]["suggested_product"] == "Soft Mango"
+    assert len(s2_parsed["extracted_orders"]) == 1
+    assert s2_parsed["extracted_orders"][0]["product_name"] == "Potato"
+    assert s2_parsed["extracted_orders"][0]["subtotal"] == 25.0
+    assert s2_parsed["calculated_total"] == 25.0
+
+    # 3. Customer repeats "2 kilo tamatar" (and also test bare "tamatar" variant) -> ₹40 + ₹25 = ₹65
+    for reply_phrase in ("2 kilo tamatar", "tamatar"):
+        def mock_transcribe_ok(self, audio_bytes, language, filename=None, initial_prompt=None, _txt=reply_phrase):
+            return _txt
+
+        monkeypatch.setattr(WhisperSpeechAdapter, "transcribe_audio_bytes", mock_transcribe_ok)
+        step3 = client.post(
+            "/api/voice/transcribe",
+            data={
+                "language": "hi",
+                "process_command": "true",
+                "session_id": sid,
+                "pending_context": _json.dumps(s2_parsed["pending_context"]),
+            },
+            files={"file": ("clarify2.webm", b"FAKEAUDIO2", "audio/webm")},
+        )
+        assert step3.status_code == 200
+        s3 = step3.json()["parsed_response"]
+        assert s3["needs_clarification"] is False
+        assert s3["conversation_state"] == "awaiting_confirmation"
+        assert s3["calculated_total"] == 65.0
+        by_name = {i["product_name"]: i for i in s3["extracted_orders"]}
+        assert by_name["Tomato"]["quantity"] == 2.0
+        assert by_name["Tomato"]["subtotal"] == 40.0
+        assert by_name["Potato"]["quantity"] == 1.0
+        assert by_name["Potato"]["subtotal"] == 25.0
