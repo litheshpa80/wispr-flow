@@ -9,6 +9,7 @@ export const LANGUAGE_OPTIONS: Array<{
   { code: "hi", label: "Hindi", nativeLabel: "हिन्दी", bcp47: "hi-IN" },
   { code: "kn", label: "Kannada", nativeLabel: "ಕನ್ನಡ", bcp47: "kn-IN" },
   { code: "ta", label: "Tamil", nativeLabel: "தமிழ்", bcp47: "ta-IN" },
+  { code: "en", label: "English", nativeLabel: "English", bcp47: "en-IN" },
 ];
 
 export function getBcp47Locale(lang: LanguageCode): string {
@@ -199,6 +200,7 @@ export function findRegionalVoice(lang: LanguageCode): SpeechSynthesisVoice | nu
     hi: ["hindi", "हिन्दी", "हिंदी"],
     kn: ["kannada", "ಕನ್ನಡ"],
     ta: ["tamil", "தமிழ்"],
+    en: ["english"],
   };
   const hints = nameHints[lang] || [];
   return (
@@ -213,6 +215,7 @@ export function getAvailableVoiceStatus(): Record<LanguageCode, boolean> {
     hi: Boolean(findRegionalVoice("hi")),
     kn: Boolean(findRegionalVoice("kn")),
     ta: Boolean(findRegionalVoice("ta")),
+    en: Boolean(findRegionalVoice("en")),
   };
 }
 

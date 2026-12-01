@@ -31,6 +31,7 @@ export function SettingsView({
     hi: false,
     kn: false,
     ta: false,
+    en: false,
   });
 
   useEffect(() => {
@@ -128,7 +129,8 @@ export function SettingsView({
                     : "border-slate-200 bg-slate-50 text-slate-700"
                 }`}
               >
-                {opt.label} ({opt.nativeLabel})
+                {opt.label}
+                {opt.nativeLabel !== opt.label ? ` (${opt.nativeLabel})` : ""}
               </button>
             ))}
           </div>
@@ -205,7 +207,8 @@ export function SettingsView({
             <dd className="mt-1 font-semibold text-slate-900">
               Hindi: {ttsVoices.hi ? "Installed" : "Missing"} &bull; Kannada:{" "}
               {ttsVoices.kn ? "Installed" : "Missing"} &bull; Tamil:{" "}
-              {ttsVoices.ta ? "Installed" : "Missing"}
+              {ttsVoices.ta ? "Installed" : "Missing"} &bull; English:{" "}
+              {ttsVoices.en ? "Installed" : "Missing"}
             </dd>
           </div>
           <div className="rounded-2xl bg-slate-50 p-4">

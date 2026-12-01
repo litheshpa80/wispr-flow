@@ -26,6 +26,7 @@ import {
   speakText,
 } from "@/lib/speech";
 import type {
+  AmbiguousItem,
   BroadcastLog,
   Customer,
   ExtractedPriceItem,
@@ -109,6 +110,22 @@ const DEMO_PHRASES: Array<{
     language: "hi",
     role: "customer",
   },
+  {
+    id: "en-price",
+    badge: "English • Price Update",
+    label: "English: Tomato 30, Potato 25, Onion 40",
+    transcript: "Today tomato is 30 rupees per kilo, potato is 25 rupees per kilo, onion is 40 rupees per kilo.",
+    language: "en",
+    role: "shopkeeper",
+  },
+  {
+    id: "en-order",
+    badge: "English • Customer Order",
+    label: "English: Send 2 kg tomato, 1 kg potato",
+    transcript: "Send 2 kg tomato and 1 kg potato",
+    language: "en",
+    role: "customer",
+  },
 ];
 
 const VOICE_REPLY_CHIPS: Record<
@@ -129,6 +146,37 @@ const VOICE_REPLY_CHIPS: Record<
     { label: 'Say "Aama"', transcript: "Aama", tone: "confirm" },
     { label: 'Say "Urulai 28"', transcript: "Urulai vilai 28 aakkunga.", tone: "edit" },
     { label: 'Say "Vendaam"', transcript: "Vendaam", tone: "cancel" },
+  ],
+  en: [
+    { label: 'Say "Yes, send it"', transcript: "Yes, send it", tone: "confirm" },
+    { label: 'Say "Potato 28"', transcript: "Potato rate 28", tone: "edit" },
+    { label: 'Say "No, cancel"', transcript: "No, cancel", tone: "cancel" },
+  ],
+};
+
+const PRICE_VOICE_REPLY_CHIPS: Record<
+  LanguageCode,
+  Array<{ label: string; transcript: string; tone: "confirm" | "edit" | "cancel" }>
+> = {
+  hi: [
+    { label: 'Say "Haan, update karo"', transcript: "Haan", tone: "confirm" },
+    { label: 'Say "Aloo 28 karo"', transcript: "Aloo ka rate 28 karo.", tone: "edit" },
+    { label: 'Say "Nahi, cancel"', transcript: "Nahi, cancel karo.", tone: "cancel" },
+  ],
+  kn: [
+    { label: 'Say "Howdu, update maadi"', transcript: "Howdu", tone: "confirm" },
+    { label: 'Say "Potato 28"', transcript: "Potato rate 28 maadi", tone: "edit" },
+    { label: 'Say "Beda"', transcript: "Beda", tone: "cancel" },
+  ],
+  ta: [
+    { label: 'Say "Aama, update pannunga"', transcript: "Aama", tone: "confirm" },
+    { label: 'Say "Urulai 28"', transcript: "Urulai vilai 28 aakkunga.", tone: "edit" },
+    { label: 'Say "Vendaam"', transcript: "Vendaam", tone: "cancel" },
+  ],
+  en: [
+    { label: 'Say "Yes, update prices"', transcript: "Yes", tone: "confirm" },
+    { label: 'Say "Potato 28"', transcript: "Potato price 28", tone: "edit" },
+    { label: 'Say "No, cancel"', transcript: "No, cancel", tone: "cancel" },
   ],
 };
 
@@ -181,8 +229,10 @@ export function VoiceAssistant({
     null
   );
   const [result, setResult] = useState<VoiceProcessResponse | null>(null);
+  const [manualTranscript, setManualTranscript] = useState("");
   const [editingPrices, setEditingPrices] = useState(false);
   const [editablePrices, setEditablePrices] = useState<ExtractedPriceItem[]>([]);
+  const [pendingPriceReviews, setPendingPriceReviews] = useState<AmbiguousItem[]>([]);
   const [broadcastBanner, setBroadcastBanner] = useState<BroadcastLog | null>(
     null
   );
@@ -197,6 +247,7 @@ export function VoiceAssistant({
   const audioChunksRef = useRef<Blob[]>([]);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const utteranceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const processingWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionTokenRef = useRef(0);
   const hasErrorRef = useRef(false);
   const finalTranscriptRef = useRef("");
@@ -213,14 +264,15 @@ export function VoiceAssistant({
   selectedCustomerRef.current = selectedCustomer;
   clarificationAttemptRef.current = clarificationAttempt;
 
-  useEffect(() => {
-    setTtsNotice(null);
-    setTtsPlaybackInfo(null);
-    setTtsVoiceStatus(getAvailableVoiceStatus());
-  }, [language]);
-
   const isListening = micState === "listening";
   const isRequestingPermission = micState === "requesting_permission";
+
+  const clearProcessingWatchdog = () => {
+    if (processingWatchdogRef.current) {
+      clearTimeout(processingWatchdogRef.current);
+      processingWatchdogRef.current = null;
+    }
+  };
 
   const clearMicTimers = () => {
     if (silenceTimerRef.current) {
@@ -231,6 +283,7 @@ export function VoiceAssistant({
       clearTimeout(utteranceTimerRef.current);
       utteranceTimerRef.current = null;
     }
+    clearProcessingWatchdog();
   };
 
   const stopMediaTracks = () => {
@@ -239,6 +292,66 @@ export function VoiceAssistant({
       mediaStreamRef.current = null;
     }
   };
+
+  const armProcessingWatchdog = (timeoutMs: number, timeoutMessage: string) => {
+    clearProcessingWatchdog();
+    processingWatchdogRef.current = setTimeout(() => {
+      processingWatchdogRef.current = null;
+      sessionTokenRef.current += 1;
+      clearMicTimers();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+      mediaRecorderRef.current = null;
+      stopMediaTracks();
+      setProcessing(false);
+      setMicAudioActive(false);
+      setMicState("error");
+      setMicErrorCode("processing-timeout");
+      setOfferWhisperFallback(true);
+      logVoiceDebug("processing watchdog timeout", { timeoutMs, timeoutMessage });
+      setRecordingStatus(timeoutMessage);
+      setErrorMsg(timeoutMessage);
+    }, timeoutMs);
+  };
+
+  useEffect(() => {
+    setTtsNotice(null);
+    setTtsPlaybackInfo(null);
+    setTtsVoiceStatus(getAvailableVoiceStatus());
+    // Reset any active recording/processing state when switching language so a stalled session never carries over
+    sessionTokenRef.current += 1;
+    clearMicTimers();
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    stopMediaTracks();
+    setMicAudioActive(false);
+    setProcessing(false);
+    setMicState((prev) =>
+      prev === "listening" || prev === "requesting_permission" || prev === "processing"
+        ? "idle"
+        : prev
+    );
+  }, [language]);
 
   useEffect(() => {
     setMicSupported(isSpeechRecognitionSupported());
@@ -331,6 +444,7 @@ export function VoiceAssistant({
       setPendingContext(null);
       setResult(null);
       setEditablePrices([]);
+      setPendingPriceReviews([]);
       setEditingPrices(false);
       setClarificationAttempt(0);
       const bLog = response.action_result?.broadcast_log as BroadcastLog | undefined;
@@ -348,6 +462,7 @@ export function VoiceAssistant({
     if (response.executed_action === "order_confirmed") {
       setPendingContext(null);
       setResult(null);
+      setPendingPriceReviews([]);
       setClarificationAttempt(0);
       setActionFeedback({
         type: "confirmed",
@@ -371,6 +486,7 @@ export function VoiceAssistant({
       setPendingContext(null);
       setResult(null);
       setEditablePrices([]);
+      setPendingPriceReviews([]);
       setEditingPrices(false);
       setClarificationAttempt(0);
       setActionFeedback({
@@ -381,8 +497,12 @@ export function VoiceAssistant({
     }
 
     setResult(response);
+    setManualTranscript(response.transcript);
     setPendingContext(response.pending_context || null);
     setEditablePrices(response.extracted_prices);
+    setPendingPriceReviews(
+      response.intent === "price_update" ? response.ambiguous_items : []
+    );
     setEditingPrices(false);
 
     if (response.needs_clarification) {
@@ -512,14 +632,21 @@ export function VoiceAssistant({
       };
 
       recorder.onstop = async () => {
+        clearProcessingWatchdog();
         stopMediaTracks();
         mediaRecorderRef.current = null;
         setMicAudioActive(false);
         logVoiceDebug("recognition ended", { mode: "whisper_audio" });
+        if (token !== sessionTokenRef.current) {
+          setProcessing(false);
+          setMicState((prev) => (prev === "processing" ? "idle" : prev));
+          return;
+        }
         const audioBlob = new Blob(audioChunksRef.current, {
           type: recorder.mimeType || "audio/webm",
         });
         if (audioBlob.size === 0) {
+          setProcessing(false);
           setMicState("error");
           setMicErrorCode("empty-audio");
           const msg = "No audio captured (empty-audio). Tap Mic to try again or use Demo Mode.";
@@ -530,6 +657,10 @@ export function VoiceAssistant({
         setMicState("processing");
         setProcessing(true);
         setRecordingStatus("Uploading & transcribing via Local Whisper...");
+        armProcessingWatchdog(
+          30000,
+          "Voice processing timed out after 30s — check backend logs or use Browser Speech / Text Fallback."
+        );
         try {
           const activeLang = languageRef.current;
           const res = await api.transcribeAudio(audioBlob, {
@@ -538,6 +669,9 @@ export function VoiceAssistant({
             customer_name: selectedCustomerRef.current,
             pending_context: pendingContextRef.current,
           });
+          if (token !== sessionTokenRef.current) {
+            return;
+          }
           logVoiceDebug("transcript received", {
             transcript: res.transcript,
             engine: res.engine,
@@ -551,6 +685,9 @@ export function VoiceAssistant({
             await handleAnalyze(res.transcript, activeLang, "whisper_local", "auto");
           }
         } catch (err) {
+          if (token !== sessionTokenRef.current) {
+            return;
+          }
           setMicState("error");
           const apiErr = err instanceof ApiError ? err : null;
           const rawMsg =
@@ -558,7 +695,12 @@ export function VoiceAssistant({
               ? err.message
               : "Audio transcription failed; Browser Speech & Demo Mode remain available.";
 
-          if (apiErr?.isNetworkError || /failed to fetch/i.test(rawMsg)) {
+          if (apiErr?.status === 408 || apiErr?.status === 504) {
+            setMicErrorCode("timeout");
+            setRecordingStatus(
+              "Audio transcription timed out — try a shorter clip, Browser Speech, or manual transcript edit."
+            );
+          } else if (apiErr?.isNetworkError || /failed to fetch/i.test(rawMsg)) {
             setMicErrorCode("network-error");
             setRecordingStatus(
               "Cannot reach backend transcription server — check FastAPI on port 8000, or use Browser Speech / Demo Mode."
@@ -586,7 +728,9 @@ export function VoiceAssistant({
           }
           setErrorMsg(rawMsg);
         } finally {
+          clearProcessingWatchdog();
           setProcessing(false);
+          setMicState((prev) => (prev === "processing" ? "error" : prev));
         }
       };
 
@@ -629,18 +773,42 @@ export function VoiceAssistant({
     // Stop active session cleanly if currently listening
     if (micState === "listening") {
       clearMicTimers();
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
-        setMicState("processing");
-        setRecordingStatus("Finishing recording...");
-        mediaRecorderRef.current.stop();
+      if (mediaRecorderRef.current) {
+        if (mediaRecorderRef.current.state === "recording") {
+          setMicState("processing");
+          setRecordingStatus("Finishing recording...");
+          armProcessingWatchdog(
+            6000,
+            "Audio recorder did not finish stopping in time — reset mic, please retry or use Text Fallback."
+          );
+          try {
+            mediaRecorderRef.current.stop();
+          } catch {
+            clearProcessingWatchdog();
+            mediaRecorderRef.current = null;
+            stopMediaTracks();
+            setMicState("error");
+            setErrorMsg("Could not stop audio recording cleanly.");
+          }
+          return;
+        }
+        mediaRecorderRef.current = null;
+        stopMediaTracks();
+        setMicState("idle");
+        setRecordingStatus("Ready — tap the microphone or use Demo Mode");
         return;
       }
       if (recognitionRef.current) {
         setMicState("processing");
         setRecordingStatus("Finishing speech capture...");
+        armProcessingWatchdog(
+          6000,
+          "Browser Speech did not respond after stopping (common in regional voices) — try Local Whisper or Text Fallback."
+        );
         try {
           recognitionRef.current.stop();
         } catch {
+          clearProcessingWatchdog();
           recognitionRef.current = null;
           setMicState("idle");
         }
@@ -958,7 +1126,13 @@ export function VoiceAssistant({
       setResult(null);
       setPendingContext(null);
       setEditablePrices([]);
+      setPendingPriceReviews([]);
       setEditingPrices(false);
+      setClarificationAttempt(0);
+      setActionFeedback({
+        type: "confirmed",
+        message: `Updated ${editablePrices.map((p) => `${p.product_name} → ${formatRupees(Number(p.price))}/${p.unit}`).join(", ")}.`,
+      });
       if (activePending) {
         void api
           .processVoice({
@@ -1096,10 +1270,12 @@ export function VoiceAssistant({
                         : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-blue-50"
                     }`}
                   >
-                    {opt.label}{" "}
-                    <span className="ml-1 text-sm font-medium opacity-90">
-                      ({opt.nativeLabel})
-                    </span>
+                    {opt.label}
+                    {opt.nativeLabel !== opt.label && (
+                      <span className="ml-1 text-sm font-medium opacity-90">
+                        ({opt.nativeLabel})
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -1499,10 +1675,101 @@ export function VoiceAssistant({
                 </p>
               )}
             </div>
-            <span className="text-xs font-semibold text-slate-500">
-              Engine: {result.speech_engine}
-            </span>
+            <div className="flex flex-col items-end gap-1 text-xs font-semibold text-slate-500">
+              <span>Engine: {result.speech_engine}</span>
+              {typeof result.transcription_confidence === "number" && (
+                <span
+                  data-testid="transcription-confidence-badge"
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                    result.low_transcription_confidence
+                      ? "bg-amber-100 text-amber-900"
+                      : "bg-emerald-100 text-emerald-900"
+                  }`}
+                >
+                  Transcript Confidence: {Math.round(result.transcription_confidence * 100)}%
+                </span>
+              )}
+            </div>
           </div>
+
+          {/* Low Confidence / Unknown Intent Manual Transcript Correction */}
+          {(result.low_transcription_confidence || result.intent === "unknown") && (
+            <div
+              data-testid="manual-transcript-correction"
+              className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 p-4"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                <div className="flex-1">
+                  <p className="text-sm font-bold text-amber-950">
+                    {result.low_transcription_confidence
+                      ? `Low Transcription Confidence (${
+                          typeof result.transcription_confidence === "number"
+                            ? `${Math.round(result.transcription_confidence * 100)}%`
+                            : "uncertain"
+                        }) — Review & correct the transcript below before confirming`
+                      : "Command Not Recognized — Edit the transcript below and re-interpret"}
+                  </p>
+                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      aria-label="Correct transcribed command"
+                      data-testid="manual-transcript-input"
+                      value={manualTranscript}
+                      onChange={(e) => setManualTranscript(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && manualTranscript.trim()) {
+                          setTranscriptInput(manualTranscript);
+                          void handleAnalyze(
+                            manualTranscript,
+                            language,
+                            "text_fallback",
+                            "auto",
+                            null
+                          );
+                        }
+                      }}
+                      className="min-h-11 flex-1 rounded-xl border border-amber-300 bg-white px-3.5 py-2 text-base font-medium text-slate-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={processing || !manualTranscript.trim()}
+                      onClick={() => {
+                        setTranscriptInput(manualTranscript);
+                        void handleAnalyze(
+                          manualTranscript,
+                          language,
+                          "text_fallback",
+                          "auto",
+                          null
+                        );
+                      }}
+                      className="min-h-11 shrink-0 rounded-xl bg-blue-800 px-4 py-2 text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-50"
+                    >
+                      Re-interpret
+                    </button>
+                    <button
+                      type="button"
+                      disabled={processing || !manualTranscript.trim()}
+                      onClick={() => {
+                        setTranscriptInput(manualTranscript);
+                        void handleAnalyze(
+                          manualTranscript,
+                          language,
+                          "text_fallback",
+                          "shopkeeper",
+                          null
+                        );
+                      }}
+                      className="min-h-11 shrink-0 rounded-xl border border-blue-300 bg-white px-4 py-2 text-sm font-bold text-blue-900 hover:bg-blue-50 disabled:opacity-50"
+                    >
+                      Parse as Price Update
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Conversational Voice Confirmation Bar */}
           {pendingContext && (
@@ -1510,14 +1777,22 @@ export function VoiceAssistant({
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-indigo-800">
-                    {result.needs_clarification
-                      ? "Clarification Active — Repeat Unclear Item"
-                      : "Voice Confirmation Active — No Button Required"}
+                    {result.intent === "price_update"
+                      ? pendingPriceReviews.length > 0 || result.needs_clarification
+                        ? "Price-Update Clarification Active — Review Items Below"
+                        : "Price-Update Confirmation Active — No Button Required"
+                      : result.needs_clarification
+                        ? "Clarification Active — Repeat Unclear Item"
+                        : "Voice Confirmation Active — No Button Required"}
                   </p>
                   <p className="mt-0.5 text-sm font-semibold text-indigo-950">
-                    {result.needs_clarification
-                      ? "Speak or type the unclear item (e.g. '2 kilo tamatar') to complete the order, or cancel."
-                      : "Speak or tap a voice reply below to confirm, edit, or cancel."}
+                    {result.intent === "price_update"
+                      ? pendingPriceReviews.length > 0 || result.needs_clarification
+                        ? "Approve or skip flagged items in the Price-Update Review below, or speak/type a rate correction (e.g. 'Tamatar 30 rupaye kilo')."
+                        : "Speak 'Haan' to confirm, 'Aloo 28 karo' to adjust, or use the buttons below."
+                      : result.needs_clarification
+                        ? "Speak or type the unclear item (e.g. '2 kilo tamatar') to complete the order, or cancel."
+                        : "Speak or tap a voice reply below to confirm, edit, or cancel."}
                   </p>
                 </div>
                 <button
@@ -1531,11 +1806,15 @@ export function VoiceAssistant({
                 </button>
               </div>
               <div className="mt-3 flex flex-wrap gap-2">
-                {VOICE_REPLY_CHIPS[language]
+                {(result.intent === "price_update"
+                  ? PRICE_VOICE_REPLY_CHIPS[language]
+                  : VOICE_REPLY_CHIPS[language]
+                )
                   .filter(
                     (chip) =>
-                      !result.needs_clarification ||
+                      (!result.needs_clarification && pendingPriceReviews.length === 0) ||
                       chip.tone === "cancel" ||
+                      result.intent === "price_update" ||
                       result.ambiguous_items.some(
                         (a) =>
                           a.missing_field === "new_product_approval" ||
@@ -1566,8 +1845,8 @@ export function VoiceAssistant({
             </div>
           )}
 
-          {/* Ambiguity / Clarification / New Product Approval Guard */}
-          {result.needs_clarification && (
+          {/* Customer-Order & Unknown Ambiguity / Clarification Guard (never shown for price_update) */}
+          {result.needs_clarification && result.intent !== "price_update" && (
             <div className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 p-4">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="mt-0.5 h-6 w-6 shrink-0 text-amber-700" />
@@ -1619,6 +1898,7 @@ export function VoiceAssistant({
                         setResult(null);
                         setPendingContext(null);
                         setEditablePrices([]);
+                        setPendingPriceReviews([]);
                         setClarificationAttempt(0);
                         if (activePending) {
                           void api
@@ -1642,84 +1922,236 @@ export function VoiceAssistant({
             </div>
           )}
 
-          {/* Price Update Confirmation */}
-          {result.intent === "price_update" && editablePrices.length > 0 && (
-            <div className="mt-5 space-y-4">
+          {/* Dedicated Price-Update Review & Confirmation Section */}
+          {result.intent === "price_update" &&
+            (editablePrices.length > 0 || pendingPriceReviews.length > 0) && (
+            <div data-testid="price-update-review" className="mt-5 space-y-4">
               <div className="rounded-2xl bg-blue-50 px-5 py-4">
                 <p className="text-xs font-bold uppercase tracking-wider text-blue-800">
-                  Confirmation Required Before Publishing
+                  Price-Update Review &bull; Confirmation Required Before Saving
                 </p>
                 <p className="mt-1 text-xl font-extrabold text-blue-950">
-                  &ldquo;{result.confirmation_prompt}&rdquo;
+                  {editablePrices.length > 0
+                    ? `Proposed Rates: ${editablePrices
+                        .map(
+                          (item) =>
+                            `${item.product_name} ${formatRupees(item.price)}/${item.unit}`
+                        )
+                        .join(", ")}`
+                    : "Review & approve flagged items below"}
+                  {pendingPriceReviews.length > 0
+                    ? ` • ${pendingPriceReviews.length} item${
+                        pendingPriceReviews.length > 1 ? "s" : ""
+                      } awaiting approval`
+                    : ""}
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {editablePrices.map((item, idx) => (
-                  <div
-                    key={`${item.product_name}-${idx}`}
-                    data-testid="extracted-price-card"
-                    data-product={item.product_name}
-                    data-price={item.price}
-                    className="flex items-center justify-between rounded-2xl border border-slate-200 p-4"
-                  >
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-lg font-bold text-slate-900">
-                          {item.product_name}
-                        </p>
-                        {item.match_type && item.match_type !== "exact" && (
-                          <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-700">
-                            {item.match_type}{" "}
-                            {item.confidence ? `${Math.round(item.confidence * 100)}%` : ""}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-sm text-slate-500">
-                        {item.previous_price !== null
-                          ? `Previous: ${formatRupees(item.previous_price)}/${item.unit}`
-                          : "New item"}
-                      </p>
-                    </div>
-
-                    {editingPrices ? (
-                      <div className="flex items-center gap-2">
-                        <span className="text-base font-bold text-slate-600">₹</span>
-                        <input
-                          type="number"
-                          min="1"
-                          step="0.5"
-                          value={item.price}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            setEditablePrices((prev) =>
-                              prev.map((row, rIdx) =>
-                                rIdx === idx ? { ...row, price: val } : row
-                              )
-                            );
-                          }}
-                          className="w-24 rounded-xl border border-slate-300 px-3 py-2 text-right text-lg font-bold"
-                        />
-                        <span className="text-sm font-semibold text-slate-600">
-                          /{item.unit}
-                        </span>
-                      </div>
-                    ) : (
-                      <p className="text-2xl font-extrabold text-blue-900">
-                        {formatRupees(item.price)}
-                        <span className="text-sm font-semibold text-slate-500">
-                          /{item.unit}
-                        </span>
-                      </p>
-                    )}
+              {pendingPriceReviews.length > 0 && (
+                <div
+                  data-testid="pending-price-review-list"
+                  className="space-y-3 rounded-2xl border border-amber-300 bg-amber-50 p-4"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-5 w-5 shrink-0 text-amber-700" />
+                    <p className="text-sm font-bold text-amber-950">
+                      Items Needing Shopkeeper Review Before Confirmation (No Auto-Save)
+                    </p>
                   </div>
-                ))}
-              </div>
+                  <div className="space-y-2.5">
+                    {pendingPriceReviews.map((amb, idx) => (
+                      <div
+                        key={`pending-price-${idx}-${amb.spoken_text}`}
+                        data-testid="pending-price-review-card"
+                        data-product={amb.suggested_product || amb.spoken_text}
+                        data-price={amb.suggested_price ?? ""}
+                        data-unit={amb.suggested_unit ?? "kg"}
+                        className="flex flex-col justify-between gap-3 rounded-xl border border-amber-200 bg-white p-3.5 sm:flex-row sm:items-center"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-base font-bold text-slate-900">
+                              {amb.suggested_product || amb.spoken_text}
+                            </p>
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                              {amb.missing_field === "new_product_approval"
+                                ? "New Product Approval"
+                                : "Needs Review"}
+                            </span>
+                            {amb.suggested_price !== null &&
+                              amb.suggested_price !== undefined && (
+                                <span className="text-sm font-extrabold text-blue-900">
+                                  Proposed: {formatRupees(amb.suggested_price)}/
+                                  {amb.suggested_unit || "kg"}
+                                </span>
+                              )}
+                          </div>
+                          <p className="mt-0.5 text-xs font-medium text-slate-600">
+                            {amb.reason}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {amb.suggested_product &&
+                            amb.suggested_price !== null &&
+                            amb.suggested_price !== undefined && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const proposedName = amb.suggested_product as string;
+                                  const proposedPrice = Number(amb.suggested_price);
+                                  const proposedUnit = amb.suggested_unit || "kg";
+                                  const newItem: ExtractedPriceItem = {
+                                    product_id: amb.suggested_product_id ?? null,
+                                    product_name: proposedName,
+                                    spoken_name: proposedName,
+                                    price: proposedPrice,
+                                    unit: proposedUnit,
+                                    previous_price: null,
+                                    is_new_product:
+                                      amb.missing_field === "new_product_approval",
+                                    confidence: amb.confidence || 1.0,
+                                    match_type:
+                                      amb.missing_field === "new_product_approval"
+                                        ? "new_product"
+                                        : "fuzzy",
+                                  };
+                                  setEditablePrices((prev) => {
+                                    const existingIdx = prev.findIndex(
+                                      (p) =>
+                                        p.product_name.toLowerCase() ===
+                                        proposedName.toLowerCase()
+                                    );
+                                    if (existingIdx >= 0) {
+                                      return prev.map((p, i) =>
+                                        i === existingIdx ? newItem : p
+                                      );
+                                    }
+                                    return [...prev, newItem];
+                                  });
+                                  setPendingPriceReviews((prev) =>
+                                    prev.filter((_, rIdx) => rIdx !== idx)
+                                  );
+                                }}
+                                className="min-h-10 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                              >
+                                Approve &amp; Include
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingPriceReviews((prev) =>
+                                prev.filter((_, rIdx) => rIdx !== idx)
+                              )
+                            }
+                            className="min-h-10 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Skip Item
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {editablePrices.length > 0 && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {editablePrices.map((item, idx) => (
+                    <div
+                      key={`${item.product_name}-${idx}`}
+                      data-testid="extracted-price-card"
+                      data-product={item.product_name}
+                      data-price={item.price}
+                      data-unit={item.unit}
+                      className="flex items-center justify-between rounded-2xl border border-slate-200 p-4"
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-lg font-bold text-slate-900">
+                            {item.product_name}
+                          </p>
+                          {item.is_new_product && (
+                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                              New product
+                            </span>
+                          )}
+                          {item.match_type &&
+                            item.match_type !== "exact" &&
+                            item.match_type !== "new_product" && (
+                              <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-700">
+                                {item.match_type}{" "}
+                                {item.confidence
+                                  ? `${Math.round(item.confidence * 100)}%`
+                                  : ""}
+                              </span>
+                            )}
+                        </div>
+                        <p className="text-sm text-slate-500">
+                          {item.previous_price !== null
+                            ? `Previous: ${formatRupees(item.previous_price)}/${item.unit}`
+                            : "New catalog item (saved only after confirm)"}
+                        </p>
+                      </div>
+
+                      {editingPrices ? (
+                        <div className="flex items-center gap-2">
+                          <span className="text-base font-bold text-slate-600">₹</span>
+                          <input
+                            type="number"
+                            min="1"
+                            step="0.5"
+                            value={item.price}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              setEditablePrices((prev) =>
+                                prev.map((row, rIdx) =>
+                                  rIdx === idx ? { ...row, price: val } : row
+                                )
+                              );
+                            }}
+                            className="w-24 rounded-xl border border-slate-300 px-3 py-2 text-right text-lg font-bold"
+                          />
+                          <select
+                            aria-label={`Unit for ${item.product_name}`}
+                            value={item.unit}
+                            onChange={(e) => {
+                              const unitVal = e.target.value;
+                              setEditablePrices((prev) =>
+                                prev.map((row, rIdx) =>
+                                  rIdx === idx ? { ...row, unit: unitVal } : row
+                                )
+                              );
+                            }}
+                            className="rounded-xl border border-slate-300 bg-white px-2 py-2 text-sm font-semibold text-slate-700"
+                          >
+                            <option value="kg">/kg</option>
+                            <option value="litre">/litre</option>
+                            <option value="piece">/piece</option>
+                          </select>
+                        </div>
+                      ) : (
+                        <p className="text-2xl font-extrabold text-blue-900">
+                          {formatRupees(item.price)}
+                          <span className="text-sm font-semibold text-slate-500">
+                            /{item.unit}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <button
                   type="button"
-                  disabled={submitting || result.needs_clarification}
+                  disabled={
+                    submitting ||
+                    editablePrices.length === 0 ||
+                    pendingPriceReviews.length > 0
+                  }
                   onClick={() => void handleConfirmPrices()}
                   className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-6 py-3 text-base font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 sm:w-auto"
                 >
@@ -1727,14 +2159,16 @@ export function VoiceAssistant({
                   {submitting ? "Updating..." : "Confirm Prices & Share"}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setEditingPrices((prev) => !prev)}
-                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl border border-blue-200 bg-blue-50 px-5 py-3 text-base font-bold text-blue-900 hover:bg-blue-100 sm:w-auto"
-                >
-                  <Edit3 className="h-5 w-5" />
-                  {editingPrices ? "Done Editing" : "Edit Prices"}
-                </button>
+                {editablePrices.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingPrices((prev) => !prev)}
+                    className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl border border-blue-200 bg-blue-50 px-5 py-3 text-base font-bold text-blue-900 hover:bg-blue-100 sm:w-auto"
+                  >
+                    <Edit3 className="h-5 w-5" />
+                    {editingPrices ? "Done Editing" : "Edit Prices"}
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1743,6 +2177,7 @@ export function VoiceAssistant({
                     setResult(null);
                     setPendingContext(null);
                     setEditablePrices([]);
+                    setPendingPriceReviews([]);
                     setEditingPrices(false);
                     setClarificationAttempt(0);
                     if (activePending) {

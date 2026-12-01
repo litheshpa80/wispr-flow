@@ -242,6 +242,11 @@ export function OrdersView({
                       >
                         {order.status.replace("_", " ")}
                       </span>
+                      {order.payment_status === "demo_paid" && (
+                        <span className="rounded-full bg-indigo-100 px-3 py-0.5 text-xs font-bold text-indigo-800">
+                          Demo Paid &bull; {order.payment_method || "UPI (Demo)"}
+                        </span>
+                      )}
                     </div>
 
                     <div className="mt-2 flex flex-wrap gap-2">

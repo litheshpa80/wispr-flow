@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "awaaz_dukaan.db"
@@ -35,7 +35,27 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
-    """Create all database tables."""
+    """Create all database tables and safely backfill new columns on existing SQLite DBs."""
     from app.models import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+
+    if DATABASE_URL.startswith("sqlite"):
+        order_migrations = {
+            "payment_status": "VARCHAR(30) NOT NULL DEFAULT 'unpaid'",
+            "payment_method": "VARCHAR(60) NOT NULL DEFAULT ''",
+            "payment_reference": "VARCHAR(120) NOT NULL DEFAULT ''",
+            "payment_upi_id": "VARCHAR(120) NOT NULL DEFAULT ''",
+            "paid_amount": "FLOAT",
+            "paid_at": "DATETIME",
+        }
+        with engine.begin() as conn:
+            existing_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(orders)")).fetchall()
+            }
+            for col_name, col_def in order_migrations.items():
+                if col_name not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE orders ADD COLUMN {col_name} {col_def}")
+                    )

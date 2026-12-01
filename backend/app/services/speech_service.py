@@ -9,11 +9,16 @@ from abc import ABC, abstractmethod
 from difflib import SequenceMatcher
 import importlib.util
 import io
+import logging
+import math
 import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy.orm import Session
 
@@ -152,6 +157,9 @@ def _decode_audio_to_float32_mono_16k(
                 pass
 
 
+LOW_TRANSCRIPTION_CONFIDENCE_THRESHOLD = 0.65
+
+
 class WhisperSpeechAdapter(BaseSpeechAdapter):
     """Local offline Whisper speech-to-text adapter backed by faster-whisper.
 
@@ -170,6 +178,7 @@ class WhisperSpeechAdapter(BaseSpeechAdapter):
         self.model_size = model_size or os.getenv("WHISPER_MODEL_SIZE", "small")
         self.device = device or os.getenv("WHISPER_DEVICE", "cpu")
         self.compute_type = compute_type or os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+        self.last_transcription_metadata: Dict[str, Any] = {}
 
     @property
     def engine_name(self) -> str:
@@ -206,6 +215,68 @@ class WhisperSpeechAdapter(BaseSpeechAdapter):
         self._cached_models[cache_key] = model
         return model
 
+    @staticmethod
+    def _score_whisper_segments(
+        segment_list: List[Any],
+        detected_lang: Optional[str],
+        detected_prob: float,
+    ) -> Dict[str, Any]:
+        """Compute normalized transcript confidence (0..1) from Whisper segment logprobs."""
+        if not segment_list:
+            return {
+                "confidence": 0.0,
+                "low_confidence": True,
+                "avg_logprob": None,
+                "no_speech_prob": None,
+                "detected_language": detected_lang,
+                "language_probability": round(detected_prob, 2),
+            }
+
+        logprobs = [
+            float(getattr(seg, "avg_logprob"))
+            for seg in segment_list
+            if getattr(seg, "avg_logprob", None) is not None
+        ]
+        no_speech_probs = [
+            float(getattr(seg, "no_speech_prob"))
+            for seg in segment_list
+            if getattr(seg, "no_speech_prob", None) is not None
+        ]
+        comp_ratios = [
+            float(getattr(seg, "compression_ratio"))
+            for seg in segment_list
+            if getattr(seg, "compression_ratio", None) is not None
+        ]
+
+        mean_logprob = sum(logprobs) / len(logprobs) if logprobs else -0.35
+        mean_no_speech = (
+            sum(no_speech_probs) / len(no_speech_probs) if no_speech_probs else 0.0
+        )
+        max_comp = max(comp_ratios) if comp_ratios else 1.0
+
+        token_prob = max(0.0, min(1.0, math.exp(mean_logprob)))
+        score = token_prob * (1.0 - 0.5 * max(0.0, min(1.0, mean_no_speech)))
+        if max_comp > 2.4:
+            score *= 0.6
+        if detected_prob and detected_prob < 0.45:
+            score *= 0.85
+
+        confidence = round(max(0.0, min(1.0, score)), 2)
+        low_confidence = (
+            confidence < LOW_TRANSCRIPTION_CONFIDENCE_THRESHOLD
+            or mean_no_speech > 0.55
+            or max_comp > 2.4
+            or (0.0 < detected_prob < 0.45)
+        )
+        return {
+            "confidence": confidence,
+            "low_confidence": low_confidence,
+            "avg_logprob": round(mean_logprob, 3),
+            "no_speech_prob": round(mean_no_speech, 3),
+            "detected_language": detected_lang,
+            "language_probability": round(detected_prob, 2),
+        }
+
     def transcribe_audio_bytes(
         self,
         audio_bytes: bytes,
@@ -217,45 +288,68 @@ class WhisperSpeechAdapter(BaseSpeechAdapter):
         if not audio_bytes:
             raise ValueError("Uploaded audio payload is empty.")
 
+        t_start = time.perf_counter()
         model = self._get_model()
         audio_waveform = _decode_audio_to_float32_mono_16k(
             audio_bytes=audio_bytes,
             filename=filename,
         )
         preferred_lang = language if language in ("hi", "kn", "ta", "en") else None
+        transcribe_kwargs: Dict[str, Any] = {
+            "task": "transcribe",
+            "initial_prompt": initial_prompt,
+            "vad_filter": True,
+            "beam_size": 3,
+            "condition_on_previous_text": False,
+            "max_new_tokens": 96,
+            "repetition_penalty": 1.2,
+            "no_repeat_ngram_size": 3,
+        }
 
-        # Treat selected UI language as a preference, not a hard transcription lock,
-        # so English/Hinglish/code-mixed speech transcribes accurately in any mode,
-        # while explicitly staying in transcribe mode (never translating).
+        # Run explicit selected language first (critical for Kannada/Hindi/Tamil so
+        # Whisper does not misclassify regional speech as English, while repetition
+        # guards + bounded max_new_tokens prevent CPU beam-search stalls).
         segments, info = model.transcribe(
             audio_waveform,
-            language=None,
-            task="transcribe",
-            initial_prompt=initial_prompt,
-            vad_filter=True,
-            beam_size=5,
+            language=preferred_lang,
+            **transcribe_kwargs,
         )
         segment_list = list(segments)
-        detected_lang = getattr(info, "language", None)
+        detected_lang = getattr(info, "language", None) or preferred_lang
         detected_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+        chosen_meta = self._score_whisper_segments(
+            segment_list, detected_lang, detected_prob
+        )
 
-        if preferred_lang and (
-            detected_lang not in ("en", "hi", "kn", "ta") or detected_prob < 0.50
-        ):
-            fallback_segments, _ = model.transcribe(
+        # Rescue pass with auto language detection when explicit regional mode yields no speech
+        # or low confidence (e.g., code-switched Kanglish/Hinglish mixing English & regional words).
+        rescue_threshold = 0.58 if preferred_lang in ("kn", "hi", "ta") else 0.45
+        if preferred_lang and (not segment_list or chosen_meta["confidence"] < rescue_threshold):
+            fb_segments, fb_info = model.transcribe(
                 audio_waveform,
-                language=preferred_lang,
-                task="transcribe",
-                initial_prompt=initial_prompt,
-                vad_filter=True,
-                beam_size=5,
+                language=None,
+                **transcribe_kwargs,
             )
-            fallback_list = list(fallback_segments)
+            fallback_list = list(fb_segments)
             if fallback_list:
-                segment_list = fallback_list
+                fb_lang = getattr(fb_info, "language", None)
+                fb_prob = float(getattr(fb_info, "language_probability", 0.0) or 0.0)
+                fb_meta = self._score_whisper_segments(fallback_list, fb_lang, fb_prob)
+                if not segment_list or fb_meta["confidence"] > chosen_meta["confidence"]:
+                    segment_list = fallback_list
+                    chosen_meta = fb_meta
 
+        self.last_transcription_metadata = chosen_meta
         transcript = " ".join(
             seg.text.strip() for seg in segment_list if getattr(seg, "text", "").strip()
+        )
+        logger.info(
+            "Whisper transcribe completed in %.2fs (pref=%s, detected=%s, conf=%.2f, chars=%d)",
+            time.perf_counter() - t_start,
+            preferred_lang,
+            chosen_meta.get("detected_language"),
+            chosen_meta.get("confidence", 0.0),
+            len(transcript),
         )
         return " ".join(transcript.split())
 
@@ -300,7 +394,7 @@ def get_speech_provider_status() -> dict:
         "configured_provider": configured,
         "whisper_installed": WhisperSpeechAdapter.is_available(),
         "whisper_model_size": os.getenv("WHISPER_MODEL_SIZE", "small"),
-        "supported_languages": ["hi", "kn", "ta"],
+        "supported_languages": ["hi", "kn", "ta", "en"],
         "fallback_engine": "browser_stt",
         "requires_api_key": False,
     }
@@ -327,13 +421,21 @@ NUMBER_WORDS: Dict[str, float] = {
     "seven": 7.0, "saat": 7.0, "elu": 7.0, "ezhu": 7.0, "सात": 7.0, "ಏಳು": 7.0, "ஏழு": 7.0,
     "eight": 8.0, "aath": 8.0, "entu": 8.0, "ettu": 8.0, "आठ": 8.0, "ಎಂಟು": 8.0, "எட்டு": 8.0,
     "nine": 9.0, "nau": 9.0, "ombattu": 9.0, "onbathu": 9.0, "नौ": 9.0, "ಒಂಬತ್ತು": 9.0, "ஒன்பது": 9.0,
-    "ten": 10.0, "das": 10.0, "hattu": 10.0, "patthu": 10.0, "दस": 10.0, "ಹತ್ತು": 10.0, "பத்து": 10.0,
-    "fifteen": 15.0, "pandrah": 15.0, "पंद्रह": 15.0, "ಹದಿನೈದು": 15.0, "பதினைந்து": 15.0,
-    "twenty": 20.0, "bees": 20.0, "ippattu": 20.0, "irubathu": 20.0, "बीस": 20.0, "ಇಪ್ಪತ್ತು": 20.0, "இருபது": 20.0,
-    "twentyfive": 25.0, "pachis": 25.0, "pachchis": 25.0, "पच्चीस": 25.0, "ಇಪ್ಪತ್ತೈದು": 25.0, "இருபத்தைந்து": 25.0,
-    "thirty": 30.0, "tees": 30.0, "muvattu": 30.0, "muppathu": 30.0, "तीस": 30.0, "ಮೂವತ್ತು": 30.0, "முப்பது": 30.0,
-    "forty": 40.0, "chalis": 40.0, "nalavattu": 40.0, "narpathu": 40.0, "चालीस": 40.0, "ನಲವತ್ತು": 40.0, "நாற்பது": 40.0,
-    "fifty": 50.0, "pachas": 50.0, "aivattu": 50.0, "aimbathu": 50.0, "पचास": 50.0, "ಐವತ್ತು": 50.0, "ஐம்பது": 50.0,
+    "ten": 10.0, "das": 10.0, "hattu": 10.0, "hatthu": 10.0, "hatu": 10.0, "patthu": 10.0, "दस": 10.0, "ಹತ್ತು": 10.0, "பத்து": 10.0,
+    "twelve": 12.0, "barah": 12.0, "hanneradu": 12.0, "बारह": 12.0,
+    "fifteen": 15.0, "pandrah": 15.0, "hadinaidu": 15.0, "पंद्रह": 15.0, "ಹದಿನೈದು": 15.0, "பதினைந்து": 15.0,
+    "twenty": 20.0, "bees": 20.0, "ippattu": 20.0, "ipattu": 20.0, "ipatu": 20.0, "irubathu": 20.0, "बीस": 20.0, "ಇಪ್ಪತ್ತು": 20.0, "இருபது": 20.0,
+    "twentyfive": 25.0, "pachis": 25.0, "pachchis": 25.0, "ippattaidu": 25.0, "ipataidu": 25.0, "पच्चीस": 25.0, "ಇಪ್ಪತ್ತೈದು": 25.0, "இருபத்தைந்து": 25.0,
+    "thirty": 30.0, "tees": 30.0, "muvattu": 30.0, "muvatu": 30.0, "muvathu": 30.0, "muppathu": 30.0, "तीस": 30.0, "ಮೂವತ್ತು": 30.0, "முப்பது": 30.0,
+    "thirtyfive": 35.0, "paintees": 35.0, "paitis": 35.0, "muvattaidu": 35.0, "muvataidu": 35.0, "पैंतीस": 35.0,
+    "forty": 40.0, "chalis": 40.0, "chaalis": 40.0, "chalish": 40.0, "nalavattu": 40.0, "nalvattu": 40.0, "nalavatu": 40.0, "nalvatu": 40.0, "narpathu": 40.0,
+    "चालीस": 40.0, "ನಲವತ್ತು": 40.0, "நாற்பது": 40.0,
+    "fortyfive": 45.0, "paintalis": 45.0, "pentalis": 45.0, "nalavattaidu": 45.0, "पैंतालीस": 45.0,
+    "fifty": 50.0, "pachas": 50.0, "pachaas": 50.0, "aivattu": 50.0, "aivatu": 50.0, "aimbathu": 50.0, "पचास": 50.0, "ಐವತ್ತು": 50.0, "ஐம்பது": 50.0,
+    "sixty": 60.0, "saath": 60.0, "sath": 60.0, "aravattu": 60.0, "aravatu": 60.0, "arupathu": 60.0, "साठ": 60.0, "ಅರವತ್ತು": 60.0,
+    "seventy": 70.0, "sattar": 70.0, "eppattu": 70.0, "epattu": 70.0, "ezhubathu": 70.0, "सत्तर": 70.0, "ಎಪ್ಪತ್ತು": 70.0,
+    "eighty": 80.0, "assi": 80.0, "embattu": 80.0, "embatu": 80.0, "enbathu": 80.0, "अस्सी": 80.0, "ಎಂಬತ್ತು": 80.0,
+    "ninety": 90.0, "nabbe": 90.0, "tombattu": 90.0, "tombatu": 90.0, "thonnooru": 90.0, "नब्बे": 90.0, "ತೊಂಬತ್ತು": 90.0,
     "hundred": 100.0, "sau": 100.0, "nooru": 100.0, "सौ": 100.0, "ನೂರು": 100.0, "நூறு": 100.0,
 }
 
@@ -351,17 +453,45 @@ UNIT_ALIASES: Dict[str, str] = {
     "ಪೀಸ್": "piece", "ಕಟ್ಟು": "piece", "பீஸ்": "piece", "கட்டு": "piece",
 }
 
-PRICE_KEYWORDS = {
-    "aaj", "today", "ivattu", "innikku", "indru", "inru",
-    "rupee", "rupees", "rs", "inr", "rupaye", "rupaya", "rupayi", "rooba", "rubai",
-    "rate", "price", "bhav", "daam", "bele", "vilai",
-    "रुपये", "रुपए", "रुपया", "आज", "भाव", "दाम", "रेट", "करो",
-    "ರೂಪಾಯಿ", "ಇವತ್ತು", "ಬೆಲೆ", "ದರ", "ಮಾಡಿ",
-    "ரூபாய்", "ரூபா", "இன்று", "இன்னிக்கு", "விலை", "ஆக்குங்க",
+CURRENCY_TOKENS = {
+    "rupee", "rupees", "rs", "inr", "bucks",
+    "rupaye", "rupaya", "rupaiya", "rupaiye", "rupya", "rupiya", "rupiye", "rupay", "rupe", "rupia",
+    "rupis", "rupi", "rupys",
+    "rupayi", "roopayi", "rupaayi", "roopai", "roopay",
+    "rooba", "rubai", "roobai", "rubay", "rupai",
+    "paisa", "paise",
+    "रुपये", "रुपए", "रुपया", "रुपैया", "रुपयेस", "रुपय",
+    "रुपीस", "रुपीज़", "रुपीज", "रूपीस", "रूपीज़", "रूपीज", "रुपी", "रूपी", "आरएस",
+    "पैसा", "पैसे",
+    "ರೂಪಾಯಿ", "ರೂಪೀಸ್", "ರುಪೀಸ್", "ರೂ",
+    "ரூபாய்", "ரூபா", "ருபீஸ்", "ரூபீஸ்", "ரூ",
 }
 
+PRICE_RATE_NOUNS = {
+    "rate", "rates", "price", "prices", "cost", "costs", "costing",
+    "bhav", "daam", "dam", "keemat", "kimat",
+    "bele", "belae", "dara", "vilai", "velai",
+    "भाव", "दाम", "कीमत", "रेट", "रेट्स", "प्राइस", "कॉस्ट",
+    "ಬೆಲೆ", "ದರ", "ಪ್ರೈಸ್", "ರೇಟ್",
+    "விலை", "ரேட்", "பிரைஸ்",
+}
+
+PRICE_DAY_OR_SET_TOKENS = {
+    "aaj", "today", "ivattu", "ivatthu", "eevattu", "ivathu", "evattu",
+    "innikku", "innaikku", "indru", "inru", "abhi", "eega",
+    "karo", "kardo", "rakh", "rakho", "rakhiye", "update", "set", "change",
+    "agide", "aagide", "aytu", "aaytu", "haaki", "haki", "haku", "maadi", "madri", "madu",
+    "aakkunga", "aachu",
+    "आज", "टुडे", "करो", "रखो", "अपडेट",
+    "ಇವತ್ತು", "ಈಗ", "ಮಾಡಿ", "ಹಾಕಿ", "ಆಗಿದೆ", "ಆಯ್ತು",
+    "இன்று", "இன்னிக்கு", "ஆக்குங்க",
+}
+
+PRICE_KEYWORDS = CURRENCY_TOKENS | PRICE_RATE_NOUNS | PRICE_DAY_OR_SET_TOKENS
+
 ORDER_KEYWORDS = {
-    "bhejo", "bhejna", "chahiye", "dedo", "de", "do", "order", "send", "deliver",
+    "bhejo", "bhejna", "bhejiye", "bhej", "birjo", "burjo",
+    "chahiye", "dedo", "de", "do", "order", "send", "deliver",
     "kalsi", "kalisi", "kodu", "beku", "anuppunga", "anupunga", "upunga", "anuppu",
     "venum", "kudunga", "kodunga",
     "भेजो", "भेजना", "चाहिए", "देदो", "दीजिए", "ऑर्डर",
@@ -387,9 +517,10 @@ STOPWORDS = (
         "mattu", "matrum", "for", "please", "pls", "ji", "bhaiya", "anna", "akka",
         "liya", "liye", "ge", "ku", "la", "per", "prati", "rs.", "₹",
         "is", "are", "was", "were", "am", "a", "an", "the", "at", "of", "in", "on",
-        "to", "by", "each", "only", "cost", "costs", "costing", "sell", "selling",
-        "sold", "now", "prices", "rates", "ho", "gaya", "gayi", "hoga", "from",
-        "with", "about", "around",
+        "to", "by", "each", "only", "sell", "selling", "sold", "now",
+        "ho", "gaya", "gayi", "hoga", "hogaya", "hogayi", "wala", "wali", "wale",
+        "idhe", "ide", "idi", "from", "with", "about", "around",
+        "पर", "प्रती", "इज", "इज़", "ए", "ऑफ", "अ",
         "का", "के", "की", "को", "से", "में", "है", "हैं", "और", "तथा", "लिए", "प्रति",
         "ಮತ್ತು", "ಹಾಗೂ", "ಗೆ", "ನ", "ಲ್ಲಿ", "ಇದೆ",
         "மற்றும்", "க்கு", "உள்ள", "ஆகும்",
@@ -415,8 +546,11 @@ def _format_num(val: float) -> str:
 
 
 def _normalize_text(text: str) -> str:
-    cleaned = re.sub(r"\bRs\.", " rs ", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(\w)['’]s\b", r"\1", text)
+    cleaned = re.sub(r"\bRs\.", " rs ", cleaned, flags=re.IGNORECASE)
     cleaned = cleaned.translate(NATIVE_DIGIT_TRANS).replace("₹", " rs ").replace("/", " ")
+    # Separate intra-word hyphens like "alug-price" -> "alug price"
+    cleaned = re.sub(r"(?<=[A-Za-z\u0900-\u0D7F])-(?=[A-Za-z\u0900-\u0D7F])", " ", cleaned)
     # Separate attached digits and words e.g., "30rs" or "2kg" or "30रुपये"
     cleaned = re.sub(r"(\d+(?:\.\d+)?)([A-Za-z\u0900-\u0D7F]+)", r"\1 \2", cleaned)
     cleaned = re.sub(r"([A-Za-z\u0900-\u0D7F]+)(\d+(?:\.\d+)?)", r"\1 \2", cleaned)
@@ -424,10 +558,10 @@ def _normalize_text(text: str) -> str:
 
 
 def _split_clauses(text: str) -> List[str]:
-    # Split on commas, semicolons, sentence periods (preserving decimals like 35.5), danda, newlines, or conjunctions
+    # Split on commas, semicolons, ellipses, sentence periods (preserving decimals like 35.5), danda, newlines, or conjunctions
     # Note: Whisper frequently transcribes Hindi "aur" ("and") as "or".
     parts = re.split(
-        r"[,;\n।?!]+|\.(?!\d)|\b(?:aur|or|and|mattu|matrum|plus)\b|(?:और|तथा|एवं|ಮತ್ತು|ಹಾಗೂ|மற்றும்)",
+        r"[,;\n।?!]+|\.{2,}|\.(?!\d)|\b(?:aur|or|and|mattu|matrum|plus)\b|(?:और|तथा|एवं|ಮತ್ತು|ಹಾಗೂ|மற்றும்)",
         text,
         flags=re.IGNORECASE,
     )
@@ -438,33 +572,48 @@ def _split_clauses(text: str) -> List[str]:
 # (Phonetic variations like "tamater" / "aaloo" are intentionally resolved by Tier 2/3 matchers)
 BUILTIN_PRODUCT_ALIASES: Dict[str, List[str]] = {
     "tomato": [
-        "tomatoes", "tamatar", "tamataro", "thakkali", "takkali", "thakali",
-        "टमाटर", "ಟೊಮೇಟೊ", "ಟೊಮೆಟೊ", "ತಕ್ಕಾಳಿ", "தக்காளி",
+        "tomatoes", "tometo", "tomoto", "tamatar", "tamatara", "tamataro", "thakkali", "takkali", "thakali",
+        "टमाटर", "टमातर", "टोमेटो", "टमेटो", "टोमाटो", "टमाटो",
+        "ಟೊಮೇಟೊ", "ಟೊಮೆಟೊ", "ಟೊಮ್ಯಾಟೊ", "ತಕ್ಕಾಳಿ",
+        "தக்காளி", "டொமேட்டோ",
     ],
     "potato": [
-        "potatoes", "aloo", "alu", "aalu", "batata", "urulaikizhangu", "urulai kilangu",
-        "urulaikilangu", "urulai", "alugadde", "aloogadde",
-        "आलू", "ಆಲೂಗಡ್ಡೆ", "ಆಲೂ", "உருளைக்கிழங்கு", "உருளை",
+        "potatoes", "aloo", "alu", "aalu", "alug", "batata", "batate", "urulaikizhangu", "urulai kilangu",
+        "urulaikilangu", "urulai", "alugadde", "aloogadde", "alugaddi", "alugedde", "alugade", "aalugadde",
+        "आलू", "पोटैटो", "पोटेटो", "पटैटो", "पोटटो",
+        "ಆಲೂಗಡ್ಡೆ", "ಆಲೂ", "ಪೊಟಾಟೊ", "ಪೊಟ್ಯಾಟೊ",
+        "உருளைக்கிழங்கு", "உருளை", "பொட்டேட்டோ",
     ],
     "onion": [
-        "onions", "pyaz", "pyaaz", "piyaz", "piyaaz", "kanda", "vengayam", "vengaayam",
-        "eerulli", "irulli", "erulli", "प्याज", "प्याज़", "ಈರುಳ್ಳಿ", "வெங்காயம்",
+        "onions", "pyaz", "pyaaz", "pyaj", "pyaaj", "piyaz", "piyaaz", "piyaj",
+        "kanda", "vengayam", "vengaayam",
+        "eerulli", "irulli", "erulli", "eruli", "iruli", "eeruli", "neerulli", "nirulli", "eerali", "ullagaddi",
+        "प्याज", "प्याज़", "अनियन", "ऑनियन", "ओनियन", "कांदा",
+        "ಈರುಳ್ಳಿ", "ಆನಿಯನ್",
+        "வெங்காயம்", "ஆனியன்",
     ],
-    "milk": ["doodh", "dudh", "paal", "pal", "haalu", "halu", "दूध", "ಹಾಲು", "பால்"],
-    "rice": ["chawal", "chaval", "arisi", "akki", "चावल", "ಅಕ್ಕಿ", "அரிசி"],
+    "milk": ["doodh", "dudh", "paal", "pal", "haalu", "halu", "दूध", "मिल्क", "ಹಾಲು", "பால்"],
+    "rice": ["chawal", "chaval", "arisi", "akki", "चावल", "राइस", "ಅಕ್ಕಿ", "அரிசி"],
     "toor dal": [
         "toor dal", "tuvar dal", "dal", "daal", "arhar", "paruppu", "togari bele",
         "bele", "तूर दाल", "दाल", "ತೊಗರಿ ಬೇಳೆ", "ಬೇಳೆ", "துவரம் பருப்பு", "பருப்பு",
     ],
     "sugar": [
-        "cheeni", "chini", "shakkar", "sakkare", "sakkarai", "चीनी", "शक्कर",
+        "cheeni", "chini", "shakkar", "sakkare", "sakkarai", "चीनी", "शक्कर", "शुगर",
         "ಸಕ್ಕರೆ", "சர்க்கரை",
     ],
     "coriander": [
         "dhaniya", "dhania", "kothamalli", "kothambari", "kothimbir",
-        "धनिया", "ಕೊತ್ತಂಬರಿ", "கொத்தமல்லி",
+        "धनिया", "कोरिएंडर", "ಕೊತ್ತಂಬರಿ", "கொத்தமல்லி",
     ],
 }
+
+_CURRENCY_REGEX = "|".join(re.escape(tok) for tok in sorted(CURRENCY_TOKENS, key=len, reverse=True))
+_UNITS_REGEX = (
+    r"(?:kg|kgs|kilo|kilos|kilogram|kilograms|litre|litres|liter|liters|ltr|"
+    r"piece|pieces|pcs|packet|pack|केजी|किलो|किलोग्राम|लीटर|पीस|"
+    r"ಕೆಜಿ|ಕಿಲೋ|ಕಿಲೋಗ್ರಾಂ|ಲೀಟರ್|ಪೀಸ್|கிலோ|கேஜி|கிலோகிராம்|லிட்டர்|பீஸ்)"
+)
 
 
 def _phonetic_key(text: str) -> str:
@@ -515,7 +664,7 @@ def _build_alias_index(products: List[Product]) -> List[Tuple[str, Product]]:
 def _match_product_with_confidence(
     clause: str, alias_index: List[Tuple[str, Product]]
 ) -> Tuple[Optional[Product], Optional[str], float, str]:
-    """Match a clause against catalog aliases using exact, phonetic, and fuzzy tiers.
+    """Match a clause against catalog aliases using exact, inflected, phonetic, and fuzzy tiers.
 
     Returns (product, matched_alias, confidence, match_type):
     - match_type in {"exact", "phonetic", "fuzzy", "uncertain", "none"}
@@ -538,6 +687,31 @@ def _match_product_with_confidence(
         return None, None, 0.0, "none"
 
     candidate_tokens = [t for t in candidate_phrase.split() if len(t) >= 3]
+
+    # Tier 1b: Inflected Kanglish/Tanglish/Hinglish suffix & merged ASR rate-word stem match
+    # (e.g. "onionge", "eerullige", "alupraise", "alugprice")
+    # Only accept when stripped stem matches a known catalog alias verbatim or phonetically.
+    for cand in candidate_tokens:
+        if not cand.isascii():
+            continue
+        for suffix in ("ge", "ku", "ka", "ki", "ko"):
+            if cand.endswith(suffix) and len(cand) - len(suffix) >= 4:
+                stem = cand[: -len(suffix)]
+                for alias, prod in alias_index:
+                    if alias == stem:
+                        return prod, alias, 0.96, "exact"
+        for rate_suffix in ("price", "praise", "prize", "rate"):
+            if cand.endswith(rate_suffix) and len(cand) - len(rate_suffix) >= 3:
+                stem = cand[: -len(rate_suffix)]
+                for alias, prod in alias_index:
+                    if alias == stem:
+                        return prod, alias, 0.95, "exact"
+                stem_ph = _phonetic_key(stem)
+                if len(stem_ph) >= 2:
+                    for alias, prod in alias_index:
+                        if alias.isascii() and _phonetic_key(alias) == stem_ph:
+                            return prod, alias, 0.92, "phonetic"
+
     candidates_to_check = [candidate_phrase] + candidate_tokens
 
     # Tier 2: Phonetic normalization match (for ASCII / romanized Indian terms)
@@ -602,20 +776,22 @@ def _extract_number(clause: str) -> Optional[float]:
     if digit_match:
         return float(digit_match.group(1))
     tokens = re.findall(r"[\w\u0900-\u0D7F]+", clause.lower())
-    for tok in tokens:
+    for idx, tok in enumerate(tokens):
         if tok in NUMBER_WORDS:
-            return NUMBER_WORDS[tok]
+            val = NUMBER_WORDS[tok]
+            # Handle compound tens + units like "forty five" or "thirty five"
+            if val in (20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0) and idx + 1 < len(tokens):
+                nxt = NUMBER_WORDS.get(tokens[idx + 1])
+                if nxt is not None and 1.0 <= nxt <= 9.0:
+                    return val + nxt
+            return val
     return None
 
 
 def _extract_price_value(clause: str) -> Optional[float]:
     """Extract monetary price from a clause, preferring currency-adjacent numbers."""
-    currency_pattern = (
-        r"(?:rupee|rupees|rs\.?|inr|rupaye|rupaya|rupayi|rooba|rubai|"
-        r"रुपये|रुपए|रुपया|ರೂಪಾಯಿ|ರூಪಾಯಿ|ரூபாய்|ரூபா)"
-    )
     after_num = re.search(
-        rf"\b(\d+(?:\.\d+)?)\s*{currency_pattern}",
+        rf"\b(\d+(?:\.\d+)?)\s*(?:{_CURRENCY_REGEX})",
         clause,
         flags=re.IGNORECASE,
     )
@@ -623,12 +799,34 @@ def _extract_price_value(clause: str) -> Optional[float]:
         return float(after_num.group(1))
 
     before_num = re.search(
-        rf"(?:₹|{currency_pattern})\s*(\d+(?:\.\d+)?)\b",
+        rf"(?:₹|{_CURRENCY_REGEX})\s*(\d+(?:\.\d+)?)\b",
         clause,
         flags=re.IGNORECASE,
     )
     if before_num:
         return float(before_num.group(1))
+
+    # Also match currency-adjacent number words (e.g. "forty rupees", "twenty five rupees", "pachas रुपये")
+    tokens = re.findall(r"[\w\u0900-\u0D7F]+", clause.lower())
+    tens_values = (20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0)
+    for idx, tok in enumerate(tokens):
+        if tok in NUMBER_WORDS:
+            val = NUMBER_WORDS[tok]
+            if (
+                val in tens_values
+                and idx + 1 < len(tokens)
+                and tokens[idx + 1] in NUMBER_WORDS
+                and 1.0 <= NUMBER_WORDS[tokens[idx + 1]] <= 9.0
+            ):
+                compound_val = val + NUMBER_WORDS[tokens[idx + 1]]
+                prev_curr = idx > 0 and tokens[idx - 1] in CURRENCY_TOKENS
+                next_curr = idx + 2 < len(tokens) and tokens[idx + 2] in CURRENCY_TOKENS
+                if prev_curr or next_curr:
+                    return compound_val
+            prev_curr = idx > 0 and tokens[idx - 1] in CURRENCY_TOKENS
+            next_curr = idx + 1 < len(tokens) and tokens[idx + 1] in CURRENCY_TOKENS
+            if prev_curr or next_curr:
+                return val
 
     return _extract_number(clause)
 
@@ -716,13 +914,23 @@ def _prepare_price_clauses(
         has_price = _extract_price_value(text) is not None
         return has_item, has_price
 
+    # Attach pure unit/currency filler fragments to preceding price fragment and skip empty fillers
+    filtered: List[str] = []
+    for piece in expanded:
+        p_item, p_price = _classify(piece)
+        if not p_item and not p_price:
+            if filtered and _extract_unit(piece) is not None:
+                filtered[-1] = f"{filtered[-1]} {piece}".strip()
+            continue
+        filtered.append(piece)
+
     merged: List[str] = []
     i = 0
-    while i < len(expanded):
-        curr = expanded[i]
+    while i < len(filtered):
+        curr = filtered[i]
         curr_item, curr_price = _classify(curr)
-        if i + 1 < len(expanded):
-            nxt = expanded[i + 1]
+        if i + 1 < len(filtered):
+            nxt = filtered[i + 1]
             nxt_item, nxt_price = _classify(nxt)
             if (curr_item and not curr_price and nxt_price and not nxt_item) or (
                 curr_price and not curr_item and nxt_item and not nxt_price
@@ -748,6 +956,16 @@ def _extract_candidate_product_phrase(clause: str) -> str:
     return " ".join(kept).strip()
 
 
+_KNOWN_PRODUCT_WORDS = set(BUILTIN_PRODUCT_ALIASES.keys()) | {
+    alias for aliases in BUILTIN_PRODUCT_ALIASES.values() for alias in aliases
+}
+
+
+def _is_non_customer_prefix(prefix: str) -> bool:
+    low = prefix.strip().lower()
+    return low in STOPWORDS or low in _KNOWN_PRODUCT_WORDS
+
+
 def _detect_customer_name(
     transcript: str, customers: List[Customer], explicit_name: Optional[str]
 ) -> str:
@@ -763,12 +981,12 @@ def _detect_customer_name(
         ):
             return cust.name
 
-    # Pattern like "Ramesh: 2 kilo tamatar" or "रमेश: 2 किलो टमाटर"
+    # Pattern like "Ramesh: 2 kilo tamatar" or "रमेश: 2 किलो टमाटर" (ignore "Onion:" / "Rate:")
     colon_match = re.match(
         r"^\s*([A-Za-z\u0900-\u0D7F][A-Za-z\u0900-\u0D7F\s]{1,25}):\s*(.+)$",
         transcript,
     )
-    if colon_match:
+    if colon_match and not _is_non_customer_prefix(colon_match.group(1)):
         return colon_match.group(1).strip().title()
 
     liye_match = re.search(
@@ -778,7 +996,7 @@ def _detect_customer_name(
     )
     if liye_match:
         candidate = liye_match.group(1).strip()
-        if candidate.lower() not in STOPWORDS:
+        if not _is_non_customer_prefix(candidate):
             return candidate.title()
 
     return "Walk-in Customer"
@@ -786,11 +1004,11 @@ def _detect_customer_name(
 
 def _strip_customer_prefix(transcript: str) -> str:
     colon_match = re.match(
-        r"^\s*[A-Za-z\u0900-\u0D7F][A-Za-z\u0900-\u0D7F\s]{1,25}:\s*(.+)$",
+        r"^\s*([A-Za-z\u0900-\u0D7F][A-Za-z\u0900-\u0D7F\s]{1,25}):\s*(.+)$",
         transcript,
     )
-    if colon_match:
-        return colon_match.group(1).strip()
+    if colon_match and not _is_non_customer_prefix(colon_match.group(1)):
+        return colon_match.group(2).strip()
     return re.sub(
         r"[A-Za-z\u0900-\u0D7F]{2,20}\s+(?:ke liye|kaga|के लिए|க்காக)",
         "",
@@ -799,11 +1017,43 @@ def _strip_customer_prefix(transcript: str) -> str:
     ).strip()
 
 
+def _has_per_unit_rate_pattern(clause: str) -> bool:
+    """Detect explicit per-unit rate syntax (e.g. '40 per kg', '40 rupees a kilo', 'kg ge 40')."""
+    c_low = clause.lower()
+    if re.search(rf"\b(?:per|prati|each|प्रति)\s+{_UNITS_REGEX}(?!\w)", c_low):
+        return True
+    if re.search(
+        rf"(?:\b\d+(?:\.\d+)?|\b(?:{_CURRENCY_REGEX}))\s+(?:a|an|ka|ke)\s+{_UNITS_REGEX}(?!\w)",
+        c_low,
+    ):
+        return True
+    if re.search(
+        rf"\b{_UNITS_REGEX}\s+(?:ge|ku|ka|ke|rate|price|bele|bhav)\s*\d+",
+        c_low,
+    ):
+        return True
+    return False
+
+
 class VoiceCommandParser:
     """Deterministic multilingual parser for shopkeeper and customer voice commands."""
 
     def __init__(self, db: Session) -> None:
         self.db = db
+
+    @staticmethod
+    def _attach_confidence_metadata(
+        response: VoiceProcessResponse, request: VoiceProcessRequest
+    ) -> VoiceProcessResponse:
+        conf = request.transcription_confidence
+        if conf is None:
+            return response
+        is_low = conf < LOW_TRANSCRIPTION_CONFIDENCE_THRESHOLD
+        response.transcription_confidence = round(conf, 2)
+        response.low_transcription_confidence = is_low
+        if is_low and response.intent != "unknown":
+            response.requires_confirmation = True
+        return response
 
     def parse(self, request: VoiceProcessRequest) -> VoiceProcessResponse:
         adapter = get_speech_adapter(request.audio_source)
@@ -828,27 +1078,30 @@ class VoiceCommandParser:
                 pending=active_pending,
             )
             if contextual_response is not None:
-                return contextual_response
+                return self._attach_confidence_metadata(contextual_response, request)
 
         # 1. Check daily summary intent first
         if any(phrase in lower_norm for phrase in SUMMARY_PHRASES):
             stats = compute_dashboard_stats(self.db)
             reply = self._localized_summary_reply(request.language, stats)
-            return VoiceProcessResponse(
-                intent="daily_summary",
-                language=request.language,
-                transcript=request.transcript,
-                normalized_transcript=normalized,
-                speech_engine=adapter.engine_name,
-                confirmation_prompt=stats.daily_summary_text,
-                voice_reply=reply,
-                tts_text=reply,
-                requires_confirmation=False,
-                needs_clarification=False,
-                mark_for_review=False,
-                summary_stats=stats.model_dump(),
-                conversation_state="completed",
-                pending_context=active_pending,
+            return self._attach_confidence_metadata(
+                VoiceProcessResponse(
+                    intent="daily_summary",
+                    language=request.language,
+                    transcript=request.transcript,
+                    normalized_transcript=normalized,
+                    speech_engine=adapter.engine_name,
+                    confirmation_prompt=stats.daily_summary_text,
+                    voice_reply=reply,
+                    tts_text=reply,
+                    requires_confirmation=False,
+                    needs_clarification=False,
+                    mark_for_review=False,
+                    summary_stats=stats.model_dump(),
+                    conversation_state="completed",
+                    pending_context=active_pending,
+                ),
+                request,
             )
 
         products: List[Product] = self.db.query(Product).all()
@@ -859,54 +1112,73 @@ class VoiceCommandParser:
             request.transcript, customers, request.customer_name
         )
         command_body = _strip_customer_prefix(normalized)
-        clauses = _split_clauses(_normalize_text(command_body))
+        norm_command_text = _normalize_text(command_body)
+        clauses = _split_clauses(norm_command_text)
 
         intent = self._detect_intent(
-            lower_norm=lower_norm, clauses=clauses, role=request.role
+            lower_norm=norm_command_text.lower(),
+            clauses=clauses,
+            role=request.role,
+            alias_index=alias_index,
         )
 
         if intent == "price_update":
-            return self._handle_price_update(
-                request=request,
-                normalized=normalized,
-                engine_name=adapter.engine_name,
-                clauses=clauses,
-                alias_index=alias_index,
+            return self._attach_confidence_metadata(
+                self._handle_price_update(
+                    request=request,
+                    normalized=normalized,
+                    engine_name=adapter.engine_name,
+                    clauses=clauses,
+                    alias_index=alias_index,
+                ),
+                request,
             )
 
         if intent == "place_order":
-            return self._handle_order(
-                request=request,
-                normalized=normalized,
-                engine_name=adapter.engine_name,
-                clauses=clauses,
-                alias_index=alias_index,
-                customer_name=customer_name,
+            return self._attach_confidence_metadata(
+                self._handle_order(
+                    request=request,
+                    normalized=normalized,
+                    engine_name=adapter.engine_name,
+                    clauses=clauses,
+                    alias_index=alias_index,
+                    customer_name=customer_name,
+                ),
+                request,
             )
 
-        return VoiceProcessResponse(
-            intent="unknown",
-            language=request.language,
-            transcript=request.transcript,
-            normalized_transcript=normalized,
-            speech_engine=adapter.engine_name,
-            ambiguous_items=[
-                AmbiguousItem(
-                    spoken_text=request.transcript,
-                    reason="Could not determine whether this is a price update, order, or daily summary.",
-                    missing_field="product",
-                )
-            ],
-            confirmation_prompt=self._localized_clarification_prompt(request.language),
-            voice_reply=self._localized_clarification_prompt(request.language),
-            requires_confirmation=False,
-            needs_clarification=True,
-            mark_for_review=request.clarification_attempt >= 1,
-            customer_name=customer_name,
+        clarify_prompt = self._localized_clarification_prompt(request.language)
+        return self._attach_confidence_metadata(
+            VoiceProcessResponse(
+                intent="unknown",
+                language=request.language,
+                transcript=request.transcript,
+                normalized_transcript=normalized,
+                speech_engine=adapter.engine_name,
+                ambiguous_items=[
+                    AmbiguousItem(
+                        spoken_text=request.transcript,
+                        reason="Could not determine whether this is a price update, order, or daily summary.",
+                        missing_field="product",
+                    )
+                ],
+                confirmation_prompt=clarify_prompt,
+                voice_reply=clarify_prompt,
+                tts_text=clarify_prompt,
+                requires_confirmation=False,
+                needs_clarification=True,
+                mark_for_review=request.clarification_attempt >= 1,
+                customer_name=customer_name,
+            ),
+            request,
         )
 
     def _detect_intent(
-        self, lower_norm: str, clauses: List[str], role: str
+        self,
+        lower_norm: str,
+        clauses: List[str],
+        role: str,
+        alias_index: Optional[List[Tuple[str, Product]]] = None,
     ) -> str:
         if role == "shopkeeper":
             return "price_update"
@@ -914,36 +1186,96 @@ class VoiceCommandParser:
             return "place_order"
 
         tokens = set(re.findall(r"[\w\u0900-\u0D7F]+", lower_norm))
-        price_score = len(tokens & PRICE_KEYWORDS)
-        order_score = len(tokens & ORDER_KEYWORDS)
+        currency_hits = len(tokens & CURRENCY_TOKENS)
+        rate_noun_hits = len(tokens & PRICE_RATE_NOUNS)
+        day_set_hits = len(tokens & PRICE_DAY_OR_SET_TOKENS)
+        order_verb_hits = len(tokens & ORDER_KEYWORDS)
+        per_unit_rate_hits = sum(1 for c in clauses if _has_per_unit_rate_pattern(c))
 
-        # Heuristic: "<number> <unit>" signals an order; currency words signal price update
-        unit_pattern = (
-            r"(?:\d+(?:\.\d+)?|\b(?:ek|do|teen|char|paanch|aadha|ondu|eradu|onnu|rendu)\b|"
-            r"(?:एक|दो|तीन|चार|पांच|आधा|ಒಂದು|ಎರಡು|ಮೂರು|ಅರ್ಧ|ஒன்று|இரண்டு|ரெண்டு|அரை))\s*"
-            r"(?:kg|kilo|kilos|kilogram|litre|liter|ltr|piece|pcs|packet|"
-            r"किलो|केजी|लीटर|पीस|ಕೆಜಿ|ಕಿಲೋ|ಲೀಟರ್|ಪೀಸ್|கிலோ|கேஜி|லிட்டர்|பீஸ்)"
+        qty_word_alts = "|".join(
+            re.escape(w)
+            for w in (
+                "quarter", "paav", "pao", "half", "aadha", "adha", "ardha", "arai",
+                "dedh", "dhai", "one", "ek", "ondu", "onnu", "oru",
+                "two", "do", "eradu", "rendu", "three", "teen", "tin", "mooru", "moonu",
+                "four", "char", "chaar", "nalku", "naalu", "five", "paanch", "panch", "aidu", "anju",
+                "six", "chhah", "aaru", "seven", "saat", "elu", "ezhu", "eight", "aath", "entu", "ettu",
+                "nine", "nau", "ombattu", "onbathu", "ten", "das", "hattu", "patthu",
+                "पाव", "आधा", "डेढ़", "ढाई", "एक", "दो", "तीन", "चार", "पांच",
+                "ಒಂದು", "ಎರಡು", "ಮೂರು", "ನಾಲ್ಕು", "ಐದು", "ಅರ್ಧ",
+                "ஒன்று", "இரண்டு", "ரெண்டு", "மூன்று", "நான்கு", "ஐந்து", "அரை",
+            )
         )
-        currency_pattern = (
-            r"(?:rupee|rupees|rs|inr|rupaye|rupayi|rooba|rubai|"
-            r"रुपये|रुपए|रुपया|ರೂಪಾಯಿ|ரூபாய்|ரூபா)"
-        )
+        qty_unit_regex = rf"(?:\b\d+(?:\.\d+)?|\b(?:{qty_word_alts}))\s*{_UNITS_REGEX}(?!\w)"
+
+        matched_products = 0
+        clauses_with_number = 0
+        bare_item_number_clauses = 0
+        order_qty_hits = 0
+
         for clause in clauses:
             c_low = clause.lower()
-            if re.search(unit_pattern, c_low) and not re.search(currency_pattern, c_low):
-                order_score += 2
-            if re.search(currency_pattern, c_low):
-                price_score += 2
+            if alias_index:
+                prod, _, _, mtype = _match_product_with_confidence(clause, alias_index)
+            else:
+                prod, mtype = None, "none"
 
-        if price_score > order_score:
+            has_prod = prod is not None and mtype != "uncertain"
+            if prod is not None and mtype not in ("none", "uncertain"):
+                matched_products += 1
+
+            num_val = _extract_number(clause)
+            if num_val is not None:
+                clauses_with_number += 1
+
+            clause_tokens = set(re.findall(r"[\w\u0900-\u0D7F]+", c_low))
+            clause_has_currency = bool(clause_tokens & CURRENCY_TOKENS)
+            clause_has_rate_noun = bool(clause_tokens & PRICE_RATE_NOUNS)
+            clause_has_per_unit = _has_per_unit_rate_pattern(c_low)
+            has_qty_unit = bool(re.search(qty_unit_regex, c_low))
+
+            if has_qty_unit and not clause_has_currency and not clause_has_per_unit and not clause_has_rate_noun:
+                # Shorthand shopkeeper phrase like "Aaj onion 40 kilo" / "Ivattu eerulli 40 kg"
+                # puts the product BEFORE "<num> <unit>" alongside a day/set cue and no order verb.
+                qty_before_prod = True
+                if has_prod and day_set_hits > 0 and order_verb_hits == 0:
+                    num_m = re.search(qty_unit_regex, c_low)
+                    cand_phrase = _extract_candidate_product_phrase(c_low)
+                    first_cand = cand_phrase.split()[0].lower() if cand_phrase else ""
+                    prod_pos = c_low.find(first_cand) if first_cand else -1
+                    if num_m and prod_pos != -1 and prod_pos < num_m.start():
+                        qty_before_prod = False
+                if not (has_prod and day_set_hits > 0 and order_verb_hits == 0 and not qty_before_prod):
+                    order_qty_hits += 1
+            elif has_prod and num_val is not None and not (clause_tokens & ORDER_KEYWORDS):
+                bare_item_number_clauses += 1
+
+        price_score = (
+            (currency_hits * 3)
+            + (per_unit_rate_hits * 3)
+            + (rate_noun_hits * 2)
+            + day_set_hits
+        )
+        order_score = (order_verb_hits * 3) + (order_qty_hits * 2)
+
+        # Require supporting product/currency/rate evidence so bare numbers ("Table 5")
+        # are never misclassified as price updates.
+        has_supporting_price_evidence = (
+            matched_products > 0
+            or currency_hits > 0
+            or per_unit_rate_hits > 0
+            or rate_noun_hits > 0
+        )
+
+        if (
+            price_score > order_score
+            and has_supporting_price_evidence
+            and (clauses_with_number > 0 or rate_noun_hits > 0 or currency_hits > 0)
+        ):
             return "price_update"
         if order_score > 0:
             return "place_order"
-
-        # Default fallback: if clauses look like "<item> <number>" without order verbs, treat as price update
-        if (clauses and any(
-            re.search(r"[A-Za-z\u0900-\u0D7F]+\s+\d+", c) for c in clauses
-        )) or re.search(r"[A-Za-z\u0900-\u0D7F]+[\s,]+\d+", lower_norm):
+        if bare_item_number_clauses > 0:
             return "price_update"
 
         return "unknown"
@@ -959,6 +1291,10 @@ class VoiceCommandParser:
         extracted: List[ExtractedPriceItem] = []
         ambiguous: List[AmbiguousItem] = []
         prepared_clauses = _prepare_price_clauses(clauses, alias_index)
+        is_low_trans_conf = (
+            request.transcription_confidence is not None
+            and request.transcription_confidence < LOW_TRANSCRIPTION_CONFIDENCE_THRESHOLD
+        )
 
         for clause in prepared_clauses:
             product, matched_alias, confidence, match_type = _match_product_with_confidence(
@@ -990,20 +1326,36 @@ class VoiceCommandParser:
                 if not candidate and price is None:
                     continue
                 if candidate and price is not None:
-                    ambiguous.append(
-                        AmbiguousItem(
-                            spoken_text=clause,
-                            reason=(
-                                f"'{candidate.title()}' is not in your catalog. "
-                                f"Approve adding it as a new product at ₹{_format_num(price)}/{unit or 'kg'}?"
-                            ),
-                            suggested_product=candidate.title(),
-                            suggested_price=round(price, 2),
-                            suggested_unit=unit or "kg",
-                            confidence=0.0,
-                            missing_field="new_product_approval",
+                    if is_low_trans_conf:
+                        ambiguous.append(
+                            AmbiguousItem(
+                                spoken_text=clause,
+                                reason=(
+                                    f"Low-confidence phrase '{candidate.title()}' "
+                                    f"(₹{_format_num(price)}/{unit or 'kg'}) did not match a catalog item. "
+                                    "Please review or edit the transcript."
+                                ),
+                                suggested_price=round(price, 2),
+                                suggested_unit=unit or "kg",
+                                confidence=0.0,
+                                missing_field="unknown_item",
+                            )
                         )
-                    )
+                    else:
+                        ambiguous.append(
+                            AmbiguousItem(
+                                spoken_text=clause,
+                                reason=(
+                                    f"'{candidate.title()}' is not in your catalog. "
+                                    f"Approve adding it as a new product at ₹{_format_num(price)}/{unit or 'kg'}?"
+                                ),
+                                suggested_product=candidate.title(),
+                                suggested_price=round(price, 2),
+                                suggested_unit=unit or "kg",
+                                confidence=0.0,
+                                missing_field="new_product_approval",
+                            )
+                        )
                 else:
                     if not candidate and price is not None:
                         ambiguous.append(
@@ -1019,6 +1371,10 @@ class VoiceCommandParser:
                             )
                         )
                     else:
+                        # Skip noisy/unrecognized filler words without any price when transcription
+                        # confidence is low or valid items/clarifications already exist.
+                        if is_low_trans_conf or extracted or ambiguous:
+                            continue
                         ambiguous.append(
                             AmbiguousItem(
                                 spoken_text=clause,
@@ -1042,19 +1398,30 @@ class VoiceCommandParser:
                 )
                 continue
 
-            extracted.append(
-                ExtractedPriceItem(
-                    product_id=product.id,
-                    product_name=product.name,
-                    spoken_name=(matched_alias or product.name).title(),
-                    price=round(price, 2),
-                    unit=unit or product.unit,
-                    previous_price=product.price,
-                    is_new_product=False,
-                    confidence=confidence,
-                    match_type=match_type,  # type: ignore[arg-type]
-                )
+            item_entry = ExtractedPriceItem(
+                product_id=product.id,
+                product_name=product.name,
+                spoken_name=(matched_alias or product.name).title(),
+                price=round(price, 2),
+                unit=unit or product.unit,
+                previous_price=product.price,
+                is_new_product=False,
+                confidence=confidence,
+                match_type=match_type,  # type: ignore[arg-type]
             )
+            existing_idx = next(
+                (
+                    idx
+                    for idx, prev in enumerate(extracted)
+                    if prev.product_name.lower() == product.name.lower()
+                ),
+                None,
+            )
+            if existing_idx is not None:
+                if extracted[existing_idx].price != item_entry.price:
+                    extracted[existing_idx] = item_entry
+            else:
+                extracted.append(item_entry)
 
         needs_clarification = len(ambiguous) > 0
         mark_for_review = needs_clarification and request.clarification_attempt >= 1
@@ -1074,10 +1441,14 @@ class VoiceCommandParser:
             a.missing_field == "new_product_approval" for a in ambiguous
         ):
             base_msg = "; ".join(a.reason for a in ambiguous)
+            summary = ", ".join(
+                f"{item.spoken_name} {_format_num(item.price)}/{item.unit}"
+                for item in extracted
+            )
             prompt = (
                 f"{base_msg}"
                 if not extracted
-                else f"{self._build_price_confirm_prompt(request.language, extracted)} Also: {base_msg}"
+                else f"Proposed price updates: {summary}. Also: {base_msg}"
             )
             tts_text = self._localized_new_product_tts(
                 request.language, ambiguous[0].suggested_product or "", ambiguous[0].suggested_price
@@ -1091,8 +1462,13 @@ class VoiceCommandParser:
                 raw_transcript=request.transcript,
             )
         elif extracted and ambiguous:
-            base = self._build_price_confirm_prompt(request.language, extracted)
-            prompt = f"{base} Please clarify unclear items before publishing."
+            summary = ", ".join(
+                f"{item.spoken_name} {_format_num(item.price)}/{item.unit}"
+                for item in extracted
+            )
+            prompt = (
+                f"Proposed price updates: {summary}. Please review or clarify unclear items before saving."
+            )
             tts_text = self._localized_clarification_prompt(request.language)
             voice_reply = tts_text
             conv_state = "awaiting_clarification"
@@ -1355,8 +1731,12 @@ class VoiceCommandParser:
                 customer_name=pending.customer_name,
             )
 
-        # 2. Voice confirmation
-        if self._is_confirm_utterance(lower_norm):
+        # 2. Voice confirmation (never auto-confirm if Whisper transcription confidence is low)
+        has_sufficient_conf = (
+            request.transcription_confidence is None
+            or request.transcription_confidence >= LOW_TRANSCRIPTION_CONFIDENCE_THRESHOLD
+        )
+        if self._is_confirm_utterance(lower_norm) and has_sufficient_conf:
             if pending.action_type == "price_update" and pending.extracted_prices:
                 updated_products, broadcast_log = execute_price_confirmation(
                     db=self.db,
@@ -1462,13 +1842,25 @@ class VoiceCommandParser:
                     pending=pending,
                 )
 
-        # 3. Inline correction (e.g., "Aloo ka rate 28 karo", "Urulai vilai 28 aakkunga")
-        # Guard: if the user actually spoke a fresh customer order (e.g., "2 kilo thakkali anuppunga"),
-        # do not misinterpret quantities as price corrections.
-        tokens_set = set(re.findall(r"[\w\u0900-\u0D7F]+", lower_norm))
+        # 3. Inline correction & separate clarification scopes:
+        #    - Keep price-update clarification strictly separate from customer-order clarification.
+        #    - Never hijack a fresh price update ("Today onion 40 rupees kilo") into an active order session,
+        #      and never hijack a fresh customer order ("2 kilo tamatar bhejo") into an active price session.
+        norm_pending_cmd = _normalize_text(lower_norm).lower()
+        tokens_set = set(re.findall(r"[\w\u0900-\u0D7F]+", norm_pending_cmd))
         has_order_verb = bool(tokens_set & ORDER_KEYWORDS)
-        has_price_hint = bool(tokens_set & PRICE_KEYWORDS)
-        if pending.action_type == "price_update" and not (has_order_verb and not has_price_hint):
+        has_price_hint = bool(tokens_set & PRICE_KEYWORDS) or _has_per_unit_rate_pattern(norm_pending_cmd)
+        is_price_clarification = (
+            pending.action_type == "clarify_uncertain_item"
+            and (
+                bool(pending.extracted_prices)
+                or any(a.suggested_price is not None for a in pending.ambiguous_items)
+            )
+            and not pending.extracted_orders
+        )
+        if (pending.action_type == "price_update" or is_price_clarification) and not (
+            has_order_verb and not has_price_hint
+        ):
             products: List[Product] = self.db.query(Product).all()
             alias_index = _build_alias_index(products)
             clauses = _prepare_price_clauses(
@@ -1544,7 +1936,9 @@ class VoiceCommandParser:
             )
             and not pending.extracted_prices
         )
-        if pending.action_type == "place_order" or is_order_clarification:
+        if (pending.action_type == "place_order" or is_order_clarification) and not (
+            has_price_hint and not has_order_verb
+        ):
             products = self.db.query(Product).all()
             alias_index = _build_alias_index(products)
             clauses = _split_clauses(_normalize_text(normalized))
@@ -1839,6 +2233,8 @@ class VoiceCommandParser:
         )
 
     def _localized_price_updated_reply(self, language: str) -> str:
+        if language == "en":
+            return "Prices have been updated and shared with customers."
         if language == "kn":
             return "ಬೆಲೆಗಳು ಅಪ್‌ಡೇಟ್ ಆಗಿವೆ ಮತ್ತು ಗ್ರಾಹಕರಿಗೆ ಕಳುಹಿಸಲಾಗಿದೆ."
         if language == "ta":
@@ -1849,6 +2245,8 @@ class VoiceCommandParser:
         self, language: str, customer_name: str, total: float
     ) -> str:
         t = _format_num(total)
+        if language == "en":
+            return f"Order for {customer_name} confirmed, total is {t} rupees."
         if language == "kn":
             return f"{customer_name} ಅವರ ಆರ್ಡರ್ ಖಚಿತವಾಗಿದೆ, ಒಟ್ಟು {t} ರೂಪಾಯಿ."
         if language == "ta":
@@ -1856,6 +2254,8 @@ class VoiceCommandParser:
         return f"{customer_name} का ऑर्डर कन्फर्म हो गया है, कुल {t} रुपये।"
 
     def _localized_cancel_reply(self, language: str) -> str:
+        if language == "en":
+            return "Cancelled. No changes were saved."
         if language == "kn":
             return "ರದ್ದುಗೊಳಿಸಲಾಗಿದೆ. ಯಾವುದೇ ಬದಲಾವಣೆ ಮಾಡಲಾಗಿಲ್ಲ."
         if language == "ta":
@@ -1871,6 +2271,8 @@ class VoiceCommandParser:
     ) -> str:
         parts = [f"{item.spoken_name} {_format_num(item.price)}" for item in items]
         summary = ", ".join(parts)
+        if language == "en":
+            return f"{summary}. Confirm price update?"
         if language == "kn":
             return f"{summary}. Customers ge kalisala?"
         if language == "ta":
@@ -1880,6 +2282,12 @@ class VoiceCommandParser:
     def _build_native_price_tts(
         self, language: str, items: List[ExtractedPriceItem]
     ) -> str:
+        if language == "en":
+            parts = [
+                f"{i.product_name} {_format_num(i.price)} rupees per {i.unit}"
+                for i in items
+            ]
+            return f"{', '.join(parts)}. Please confirm to update prices."
         if language == "kn":
             parts = [
                 f"{self._native_product_label(i.product_name, 'kn')} {_format_num(i.price)} ರೂಪಾಯಿ"
@@ -1902,6 +2310,8 @@ class VoiceCommandParser:
         self, language: str, product_name: str, price: Optional[float]
     ) -> str:
         price_str = _format_num(price) if price is not None else ""
+        if language == "en":
+            return f"{product_name} is not in your catalog. Approve adding it at {price_str} rupees?"
         if language == "kn":
             return f"{product_name} ನಿಮ್ಮ ಪಟ್ಟಿಯಲ್ಲಿ ಇಲ್ಲ. {price_str} ರೂಪಾಯಿಗೆ ಹೊಸ ಐಟಂ ಸೇರಿಸಲಾ?"
         if language == "ta":
@@ -1913,6 +2323,8 @@ class VoiceCommandParser:
     ) -> str:
         if suggested_product:
             native_name = self._native_product_label(suggested_product, language)
+            if language == "en":
+                return f"Did you mean {suggested_product}? Please confirm."
             if language == "kn":
                 return f"ನೀವು ಹೇಳಿದ್ದು {native_name} ನಾ? ದಯವಿಟ್ಟು ಖಚಿತಪಡಿಸಿ."
             if language == "ta":
@@ -1921,6 +2333,8 @@ class VoiceCommandParser:
         return self._localized_clarification_prompt(language)
 
     def _localized_review_marked_reply(self, language: str) -> str:
+        if language == "en":
+            return "Some items are unclear. Marked for shopkeeper review."
         if language == "kn":
             return "ಕೆಲವು ಐಟಂಗಳು ಸ್ಪಷ್ಟವಾಗಿಲ್ಲ. ಶಾಪ್‌ಕೀಪರ್ ಪರಿಶೀಲನೆಗೆ ಗುರುತಿಸಲಾಗಿದೆ."
         if language == "ta":
@@ -1933,6 +2347,8 @@ class VoiceCommandParser:
         total_str = _format_num(total)
         if needs_clarification:
             return self._localized_clarification_prompt(language)
+        if language == "en":
+            return f"Bill for {customer_name} is {total_str} rupees. Confirm order?"
         if language == "kn":
             return f"{customer_name} ಅವರ ಬಿಲ್ {total_str} ರೂಪಾಯಿ ಆಗಿದೆ. ಆರ್ಡರ್ ಖಚಿತಪಡಿಸಲಾ?"
         if language == "ta":
@@ -1942,6 +2358,8 @@ class VoiceCommandParser:
     def _localized_summary_reply(self, language: str, stats) -> str:
         rev = _format_num(stats.total_revenue_today)
         cnt = stats.total_orders_today
+        if language == "en":
+            return f"{cnt} new orders today, {rev} rupees total."
         if language == "kn":
             return f"ಇವತ್ತು {cnt} ಹೊಸ ಆರ್ಡರ್‌ಗಳು ಬಂದಿವೆ, ಒಟ್ಟು {rev} ರೂಪಾಯಿ ವ್ಯಾಪಾರವಾಗಿದೆ."
         if language == "ta":
@@ -1949,6 +2367,8 @@ class VoiceCommandParser:
         return f"आज {cnt} नए ऑर्डर आए हैं, कुल {rev} रुपये।"
 
     def _localized_clarification_prompt(self, language: str) -> str:
+        if language == "en":
+            return "Sorry, please repeat the item name and price or quantity clearly."
         if language == "kn":
             return "ಕ್ಷಮಿಸಿ, ಐಟಂ ಹೆಸರು ಮತ್ತು ಬೆಲೆ ಅಥವಾ ಪ್ರಮಾಣವನ್ನು ಸ್ಪಷ್ಟವಾಗಿ ಹೇಳಿ."
         if language == "ta":

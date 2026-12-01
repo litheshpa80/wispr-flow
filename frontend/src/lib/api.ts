@@ -3,6 +3,7 @@ import type {
   Customer,
   CustomerPayload,
   DashboardStats,
+  DemoQrPayload,
   LanguageCode,
   Order,
   OrderStatus,
@@ -34,15 +35,40 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options?.headers || {}),
-    },
-    cache: "no-store",
-  });
+async function request<T>(
+  path: string,
+  options?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs ?? 15000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      signal: options?.signal ?? controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(options?.headers || {}),
+      },
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`, {
+        status: 408,
+        isNetworkError: true,
+      });
+    }
+    const reason = err instanceof Error ? err.message : "Failed to fetch";
+    throw new ApiError(
+      `Cannot reach backend at ${API_BASE} (${reason}).`,
+      { isNetworkError: true }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
@@ -57,7 +83,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     } catch {
       // keep default detail
     }
-    throw new Error(detail);
+    throw new ApiError(detail, { status: res.status });
   }
 
   return res.json() as Promise<T>;
@@ -115,6 +141,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ status, notes }),
     }),
+  getDemoQrPayload: (orderId: number) =>
+    request<DemoQrPayload>(`/api/orders/${orderId}/demo-qr`),
+  simulateDemoPayment: (orderId: number) =>
+    request<Order>(`/api/orders/${orderId}/demo-payment`, {
+      method: "POST",
+    }),
 
   processVoice: (payload: {
     transcript: string;
@@ -159,18 +191,31 @@ export const api = {
       formData.append("pending_context", JSON.stringify(options.pending_context));
     }
 
+    const timeoutMs = 28000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
     let res: Response;
     try {
       res = await fetch(`${API_BASE}/api/voice/transcribe`, {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new ApiError(
+          `Voice transcription request timed out after ${Math.round(timeoutMs / 1000)}s — try a shorter clip or manual transcript edit.`,
+          { status: 408, isNetworkError: true }
+        );
+      }
       const reason = err instanceof Error ? err.message : "Failed to fetch";
       throw new ApiError(
         `Cannot reach transcription backend at ${API_BASE} (${reason}). Check that FastAPI is running on port 8000.`,
         { isNetworkError: true }
       );
+    } finally {
+      clearTimeout(timer);
     }
     if (!res.ok) {
       let detail = `Audio transcription failed (${res.status})`;

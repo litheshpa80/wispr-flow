@@ -1,4 +1,4 @@
-export type LanguageCode = "hi" | "kn" | "ta";
+export type LanguageCode = "hi" | "kn" | "ta" | "en";
 
 export type NavSection =
   | "dashboard"
@@ -9,6 +9,7 @@ export type NavSection =
   | "settings";
 
 export type OrderStatus = "pending" | "confirmed" | "rejected" | "needs_review";
+export type DemoPaymentStatus = "unpaid" | "demo_paid";
 
 export interface Product {
   id: number;
@@ -68,9 +69,29 @@ export interface Order {
   total_amount: number;
   raw_transcript: string;
   notes: string;
+  payment_status?: DemoPaymentStatus;
+  payment_method?: string;
+  payment_reference?: string;
+  payment_upi_id?: string;
+  paid_amount?: number | null;
+  paid_at?: string | null;
   items: OrderItem[];
   created_at: string;
   updated_at: string;
+}
+
+export interface DemoQrPayload {
+  order_id: number;
+  order_status: string;
+  shop_name: string;
+  amount: number;
+  upi_id: string;
+  payment_label: string;
+  instruction: string;
+  disclaimer: string;
+  is_demo: boolean;
+  is_real_upi_uri: boolean;
+  qr_payload: string;
 }
 
 export interface ExtractedPriceItem {
@@ -140,6 +161,8 @@ export interface VoiceProcessResponse {
   transcript: string;
   normalized_transcript: string;
   speech_engine: string;
+  transcription_confidence?: number | null;
+  low_transcription_confidence?: boolean;
   extracted_prices: ExtractedPriceItem[];
   extracted_orders: ExtractedOrderItem[];
   ambiguous_items: AmbiguousItem[];
@@ -176,6 +199,9 @@ export interface VoiceTranscribeResponse {
   transcript: string;
   language: string;
   engine: string;
+  transcription_confidence?: number | null;
+  low_confidence?: boolean;
+  detected_language?: string | null;
   parsed_response: VoiceProcessResponse | null;
 }
 

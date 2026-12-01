@@ -61,6 +61,12 @@ class Order(Base):
     total_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     raw_transcript: Mapped[str] = mapped_column(Text, default="", nullable=False)
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    payment_status: Mapped[str] = mapped_column(String(30), default="unpaid", nullable=False)
+    payment_method: Mapped[str] = mapped_column(String(60), default="", nullable=False)
+    payment_reference: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    payment_upi_id: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    paid_amount: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now

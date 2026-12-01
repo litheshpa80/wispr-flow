@@ -93,6 +93,7 @@ export function CustomersView({
             <option value="hi">Hindi</option>
             <option value="kn">Kannada</option>
             <option value="ta">Tamil</option>
+            <option value="en">English</option>
           </select>
           <input
             type="text"

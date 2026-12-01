@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 LanguageCode = Literal["hi", "kn", "ta", "en"]
 UnitType = Literal["kg", "piece", "litre"]
 OrderStatus = Literal["pending", "confirmed", "rejected", "needs_review"]
+DemoPaymentStatus = Literal["unpaid", "demo_paid"]
 
 
 class ProductBase(BaseModel):
@@ -105,11 +106,31 @@ class OrderOut(BaseModel):
     total_amount: float
     raw_transcript: str
     notes: str
+    payment_status: str = "unpaid"
+    payment_method: str = ""
+    payment_reference: str = ""
+    payment_upi_id: str = ""
+    paid_amount: Optional[float] = None
+    paid_at: Optional[datetime] = None
     items: List[OrderItemOut]
     created_at: datetime
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class DemoQrPayloadOut(BaseModel):
+    order_id: int
+    order_status: str
+    shop_name: str
+    amount: float
+    upi_id: str
+    payment_label: str
+    instruction: str
+    disclaimer: str
+    is_demo: bool = True
+    is_real_upi_uri: bool = False
+    qr_payload: str
 
 
 class ExtractedPriceItem(BaseModel):
@@ -174,6 +195,7 @@ class VoiceProcessRequest(BaseModel):
     ] = "simulated"
     session_id: Optional[str] = None
     pending_context: Optional[VoicePendingContext] = None
+    transcription_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class VoiceProcessResponse(BaseModel):
@@ -189,6 +211,8 @@ class VoiceProcessResponse(BaseModel):
     transcript: str
     normalized_transcript: str
     speech_engine: str
+    transcription_confidence: Optional[float] = None
+    low_transcription_confidence: bool = False
     extracted_prices: List[ExtractedPriceItem] = []
     extracted_orders: List[ExtractedOrderItem] = []
     ambiguous_items: List[AmbiguousItem] = []

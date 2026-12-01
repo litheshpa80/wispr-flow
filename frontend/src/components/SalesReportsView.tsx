@@ -25,6 +25,9 @@ function getLocalizedSummaryText(
     ? String(stats.total_revenue_today)
     : stats.total_revenue_today.toFixed(2).replace(/\.00$/, "");
 
+  if (language === "en") {
+    return `${stats.total_orders_today} new orders today, total revenue ${rev} rupees. ${stats.pending_orders} pending.`;
+  }
   if (language === "kn") {
     return `ಇವತ್ತು ${stats.total_orders_today} ಹೊಸ ಆರ್ಡರ್‌ಗಳು ಬಂದಿವೆ, ಒಟ್ಟು ${rev} ರೂಪಾಯಿ ವ್ಯಾಪಾರವಾಗಿದೆ. ${stats.pending_orders} ಪೆಂಡಿಂಗ್ ಇವೆ.`;
   }

@@ -308,6 +308,7 @@ export default function HomePage() {
                           </p>
                           <p className="text-xs font-semibold uppercase text-slate-500">
                             #{o.id} &bull; {o.status.replace("_", " ")}
+                            {o.payment_status === "demo_paid" ? " • Demo Paid" : ""}
                           </p>
                         </div>
                         <span className="text-lg font-extrabold text-emerald-700">
@@ -372,6 +373,11 @@ export default function HomePage() {
         onClose={() => setBillOrder(null)}
         onConfirmOrder={(id) => void handleBillStatusChange(id, "confirmed")}
         onRejectOrder={(id) => void handleBillStatusChange(id, "rejected")}
+        onOrderUpdated={async (updated) => {
+          setBillOrder(updated);
+          await loadAllData();
+        }}
+        onReturnToDashboard={() => setActiveSection("dashboard")}
         updatingId={updatingBillId}
       />
     </div>

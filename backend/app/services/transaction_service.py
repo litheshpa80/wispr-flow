@@ -17,6 +17,8 @@ def format_broadcast_message(
         f"{p.name} ₹{int(p.price) if float(p.price).is_integer() else p.price}/{p.unit}"
         for p in products
     )
+    if language == "en":
+        return f"{shop_name} today's prices: {items_str}."
     if language == "kn":
         return f"{shop_name} ಇವತ್ತಿನ ದರಗಳು: {items_str}."
     if language == "ta":
@@ -38,11 +40,24 @@ def execute_price_confirmation(
         if item.product_id is not None:
             product = db.query(Product).filter(Product.id == item.product_id).first()
         if product is None:
+            candidate_key = item.product_name.strip().lower()
             product = (
                 db.query(Product)
                 .filter(Product.name.ilike(item.product_name.strip()))
                 .first()
             )
+            if product is None:
+                for existing in db.query(Product).all():
+                    alias_tokens = {existing.name.strip().lower()}
+                    if existing.local_names:
+                        alias_tokens.update(
+                            a.strip().lower()
+                            for a in existing.local_names.split(",")
+                            if a.strip()
+                        )
+                    if candidate_key in alias_tokens:
+                        product = existing
+                        break
 
         if product is not None:
             product.price = round(item.price, 2)

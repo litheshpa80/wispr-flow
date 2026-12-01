@@ -1,9 +1,16 @@
 """Voice processing and explicit price confirmation routes."""
 
+import asyncio
+import logging
+import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
+TRANSCRIBE_TIMEOUT_SECONDS = float(os.getenv("WHISPER_TIMEOUT_SECONDS", "25"))
 
 from app.database.session import get_db
 from app.models.models import Product
@@ -63,51 +70,71 @@ async def transcribe_voice_audio(
 
     lang_code = language if language in ("hi", "kn", "ta", "en") else "hi"
     products = db.query(Product).all()
-    catalog_terms = ", ".join(p.name for p in products[:20])
+    catalog_terms = ", ".join(p.name for p in products[:12])
+    # Keep prompts concise and ASCII/romanized-heavy so faster-whisper BPE tokens stay compact
+    # and never stall Kannada/Hindi CPU decoding.
     lang_vocab_hints = {
         "hi": (
-            "Hindi/Hinglish/English kirana vocabulary: "
-            "tamatar, tomato, aloo, potato, potatoes, pyaaz, pyaz, onion, "
-            "doodh, milk, chawal, rice, toor dal, cheeni, sugar, dhaniya, coriander, "
-            "kilo, kg, litre, piece, rupees, bhejo, chahiye, haan, nahi, "
-            "टमाटर, आलू, प्याज, दूध, चावल, चीनी, किलो, रुपये."
+            "Hindi/Hinglish kirana: tamatar, tomato, aloo, potato, pyaaz, onion, "
+            "doodh, chawal, cheeni, kilo, kg, litre, rupees, rupaye, rate, aaj, bhejo, haan, nahi."
         ),
         "kn": (
-            "Kannada/English kirana vocabulary: "
-            "tomato, potato, potatoes, onion, alugadde, eerulli, haalu, akki, "
-            "togari bele, sakkare, kothambari, kilo, litre, rupayi, kalisi, beku, howdu, beda, "
-            "ಟೊಮೇಟೊ, ಆಲೂಗಡ್ಡೆ, ಈರುಳ್ಳಿ, ಹಾಲು, ಅಕ್ಕಿ."
+            "Kannada/Kanglish kirana: tomato, potato, onion, aloo, alugadde, eerulli, haalu, akki, "
+            "ippattu, muvattu, nalavattu, aivattu, ondu, eradu, mooru, hattu, "
+            "bele, rupayi, kilo, kg, rate, price, ivattu, maadi, kalisi, beku, howdu, beda."
         ),
         "ta": (
-            "Tamil/English kirana vocabulary: "
-            "thakkali, tomato, urulaikizhangu, potato, potatoes, vengayam, onion, "
-            "paal, arisi, paruppu, sakkarai, kothamalli, kilo, litre, rooba, anuppunga, venum, aama, vendaam, "
-            "தக்காளி, உருளைக்கிழங்கு, வெங்காயம், பால், அரிசி."
+            "Tamil/Tanglish kirana: thakkali, tomato, urulaikizhangu, potato, vengayam, onion, "
+            "paal, arisi, vilai, rooba, kilo, kg, rate, innikku, anuppunga, venum, aama, vendaam."
+        ),
+        "en": (
+            "English kirana: tomato, potato, onion, milk, rice, toor dal, sugar, coriander, "
+            "kilo, kg, litre, rupees, rate, price, per kg, today, send, order, yes, confirm, cancel."
         ),
     }
     clarification_hint = ""
     if parsed_pending is not None:
         clarification_hint = (
-            " Clarification mode active — listener expects missing kirana item name "
-            "(tomato, tamatar, potato, aloo, potatoes, onion, pyaaz) or confirmation."
+            " Clarification mode active: tomato, tamatar, potato, aloo, alugadde, onion, pyaaz, eerulli."
         )
     domain_prompt = (
-        f"Kirana shop catalog: {catalog_terms}. "
-        + lang_vocab_hints.get(
-            lang_code,
-            "tamatar, tomato, aloo, potato, potatoes, pyaaz, onion, kilo, litre, piece, rupees.",
-        )
+        f"Kirana catalog: {catalog_terms}. "
+        + lang_vocab_hints.get(lang_code, lang_vocab_hints["en"])
         + clarification_hint
+    )
+
+    logger.info(
+        "Audio transcribe request received (lang=%s, bytes=%d, filename=%s)",
+        lang_code,
+        len(audio_bytes),
+        file.filename,
     )
 
     adapter = WhisperSpeechAdapter()
     try:
-        transcript = adapter.transcribe_audio_bytes(
-            audio_bytes=audio_bytes,
-            language=lang_code,
-            filename=file.filename,
-            initial_prompt=domain_prompt,
+        transcript = await asyncio.wait_for(
+            run_in_threadpool(
+                adapter.transcribe_audio_bytes,
+                audio_bytes=audio_bytes,
+                language=lang_code,
+                filename=file.filename,
+                initial_prompt=domain_prompt,
+            ),
+            timeout=TRANSCRIBE_TIMEOUT_SECONDS,
         )
+    except asyncio.TimeoutError as exc:
+        logger.warning(
+            "Whisper audio transcription timed out after %.1fs (lang=%s)",
+            TRANSCRIBE_TIMEOUT_SECONDS,
+            lang_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=(
+                f"Audio transcription timed out after {int(TRANSCRIBE_TIMEOUT_SECONDS)}s "
+                "for local Whisper. Try a shorter clip, Browser Speech, or manual input."
+            ),
+        ) from exc
     except WhisperUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -119,6 +146,7 @@ async def transcribe_voice_audio(
             detail=str(exc),
         ) from exc
     except Exception as exc:
+        logger.exception("Audio transcription failed (lang=%s)", lang_code)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Audio transcription failed: {exc}",
@@ -129,6 +157,10 @@ async def transcribe_voice_audio(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="No speech detected in the uploaded audio clip.",
         )
+
+    trans_meta = getattr(adapter, "last_transcription_metadata", None) or {}
+    trans_conf = trans_meta.get("confidence")
+    low_conf = bool(trans_meta.get("low_confidence", False))
 
     parsed_response: Optional[VoiceProcessResponse] = None
     if process_command:
@@ -142,6 +174,7 @@ async def transcribe_voice_audio(
                 session_id=session_id,
                 audio_source="whisper_local",
                 pending_context=parsed_pending,
+                transcription_confidence=trans_conf,
             )
         )
 
@@ -149,6 +182,9 @@ async def transcribe_voice_audio(
         "transcript": transcript,
         "language": lang_code,
         "engine": adapter.engine_name,
+        "transcription_confidence": trans_conf,
+        "low_confidence": low_conf,
+        "detected_language": trans_meta.get("detected_language"),
         "parsed_response": parsed_response.model_dump() if parsed_response else None,
     }
 
@@ -180,7 +216,11 @@ def confirm_and_publish_prices(
         broadcast_to_customers=payload.broadcast_to_customers,
     )
 
-    if payload.language == "kn":
+    if payload.language == "en":
+        voice_reply = (
+            "Prices have been updated and the price list has been sent to saved customers."
+        )
+    elif payload.language == "kn":
         voice_reply = "ಬೆಲೆಗಳು ಅಪ್‌ಡೇಟ್ ಆಗಿವೆ ಮತ್ತು ಗ್ರಾಹಕರಿಗೆ ಲಿಸ್ಟ್ ಕಳುಹಿಸಲಾಗಿದೆ."
     elif payload.language == "ta":
         voice_reply = "விலைகள் புதுப்பிக்கப்பட்டன, வாடிக்கையாளர்களுக்கு பட்டியல் அனுப்பப்பட்டது."
