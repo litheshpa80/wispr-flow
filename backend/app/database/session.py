@@ -7,8 +7,15 @@ from typing import Generator
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "awaaz_dukaan.db"
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH.as_posix()}")
+DEFAULT_DB_PATH = (
+    Path("/tmp") / "awaaz_dukaan.db"
+    if (os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+    else Path(__file__).resolve().parent.parent.parent / "data" / "awaaz_dukaan.db"
+)
+_raw_db_url = os.getenv("DATABASE_URL") or f"sqlite:///{DEFAULT_DB_PATH.as_posix()}"
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = _raw_db_url.replace("postgres://", "postgresql://", 1)
+DATABASE_URL = _raw_db_url
 
 if DATABASE_URL.startswith("sqlite:///"):
     sqlite_file = DATABASE_URL.replace("sqlite:///", "", 1)
@@ -17,7 +24,12 @@ if DATABASE_URL.startswith("sqlite:///"):
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 
-engine = create_engine(DATABASE_URL, connect_args=connect_args, echo=False)
+engine = create_engine(
+    DATABASE_URL,
+    connect_args=connect_args,
+    pool_pre_ping=not DATABASE_URL.startswith("sqlite"),
+    echo=False,
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
